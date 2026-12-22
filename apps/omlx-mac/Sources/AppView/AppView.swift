@@ -1,5 +1,5 @@
 // AppView shell. NavigationSplitView backed by the `AppSection` enum, one
-// sidebar row per screen, grouped into Server / Models / Benchmark / General
+// sidebar row per screen, grouped into Server / App / Models / Benchmark / General
 // sections. Sized close to the minimum comfortable settings window so the
 // first open does not feel oversized, while still surviving a resize.
 //
@@ -13,6 +13,10 @@ import SwiftUI
 struct AppView: View {
     @State private var selection: AppSection? = .status
     @State private var presentedUpdate: AvailableUpdate?
+    @State private var settingsQuery = ""
+    @State private var highlightedSettingID: String?
+    @FocusState private var settingsSearchFocused: Bool
+    @FocusState private var settingsResultsFocused: Bool
 
     @AppStorage(EnhancedReadability.enabledKey) private var enhancedReadability = false
 
@@ -24,20 +28,54 @@ struct AppView: View {
             for: scheme, enhancedReadability: enhancedReadability
         )
         let section = selectedSection
+        let searchResults = SettingsSearch.results(for: settingsQuery)
 
         // The sidebar is the only way to switch screens, so it must never
         // collapse: pin visibility to `.all` and remove the toolbar toggle,
         // matching System Settings.
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            SettingsSidebar(selection: bindingForSelection())
-                .toolbar(removing: .sidebarToggle)
+            Group {
+                if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    SettingsSidebar(selection: bindingForSelection())
+                } else {
+                    SettingsSearchResults(results: searchResults, selection: $highlightedSettingID,
+                                          activate: openSetting)
+                        .focused($settingsResultsFocused)
+                }
+            }
+            .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
         } detail: {
-            ContentScaffold(section: section, detailTitle: detailTitle) {
+            ContentScaffold(
+                section: section,
+                detailTitle: detailTitle,
+                detailSubtitle: detailSubtitle,
+                ownsScrollView: section == .models && services.modelDetailID != nil
+            ) {
                 screen(for: section)
             }
         }
+        .searchable(text: $settingsQuery, placement: .sidebar,
+                    prompt: Text(String(localized: "settings.search.prompt", defaultValue: "Search Settings",
+                                        comment: "Placeholder for the global settings search field")))
+        .searchFocused($settingsSearchFocused)
+        .onSubmit(of: .search) {
+            openHighlightedSetting()
+        }
+        // Sidebar search can consume Return before onSubmit; scope key handling to search and its results.
+        .onKeyPress(.return) {
+            guard settingsSearchFocused || settingsResultsFocused else { return .ignored }
+            openHighlightedSetting()
+            return .handled
+        }
+        .onChange(of: settingsQuery) { _, _ in
+            highlightedSettingID = nil
+        }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 880, idealWidth: 880, minHeight: 600, idealHeight: 600)
+        // Fixed width, like System Settings: the sidebar plus the 720 pt
+        // content column. A wider window would only add empty margins.
+        .frame(width: 920)
+        .frame(minHeight: 600, idealHeight: 600)
         // The theme resolves this through the dynamic macOS window color so
         // the shell tracks System Settings instead of a fixed canvas color.
         .background(theme.windowBg)
@@ -51,9 +89,13 @@ struct AppView: View {
             // the menubar while AppView had never been opened).
             if let requested {
                 if requested != .models { services.modelDetailID = nil }
+                if requested != .askAI { services.askAIPage = nil }
                 selection = requested
                 services.requestedSection = nil
             }
+        }
+        .onChange(of: services.modelDetailID) { _, _ in
+            services.modelDetailPage = nil
         }
         .onChange(of: services.updates.confirmationUpdate, initial: true) { _, update in
             presentedUpdate = update
@@ -70,11 +112,27 @@ struct AppView: View {
                 },
                 onConfirm: {
                     services.updates.confirmUpdate(update)
-                    presentedUpdate = nil
+                    if services.updates.confirmationUpdate == nil {
+                        presentedUpdate = nil
+                    }
                 }
             )
                 .environment(\.omlxTheme, theme)
         }
+    }
+
+    private func openHighlightedSetting() {
+        let results = SettingsSearch.results(for: settingsQuery)
+        if let entry = results.first(where: { $0.id == highlightedSettingID }) ?? results.first {
+            openSetting(entry)
+        }
+    }
+
+    private func openSetting(_ entry: SettingsSearchEntry) {
+        highlightedSettingID = entry.id
+        services.requestedServerAnchor = nil
+        bindingForSelection().wrappedValue = entry.section
+        services.askAIPage = entry.askAIPage
     }
 
     /// Drilling out of ModelSettingsScreen via the sidebar (changing section)
@@ -86,6 +144,7 @@ struct AppView: View {
             set: { newValue in
                 guard let newValue else { return }
                 if newValue != .models { services.modelDetailID = nil }
+                if newValue != .askAI { services.askAIPage = nil }
                 selection = newValue
             }
         )
@@ -97,9 +156,22 @@ struct AppView: View {
 
     private var detailTitle: String? {
         if selectedSection == .models, let id = services.modelDetailID, !id.isEmpty {
-            return id
+            return services.modelDetailPage?.title ?? id
+        }
+        if selectedSection == .askAI, let page = services.askAIPage {
+            return page.title
         }
         return nil
+    }
+
+    /// A sub-page keeps its parent visible under its title: the section on
+    /// Ask AI pages, the model id on model settings pages.
+    private var detailSubtitle: String? {
+        if selectedSection == .askAI, let page = services.askAIPage {
+            return page.sectionTitle
+        }
+        guard selectedSection == .models, services.modelDetailPage != nil else { return nil }
+        return services.modelDetailID
     }
 
     @ViewBuilder
@@ -109,11 +181,12 @@ struct AppView: View {
         case .appearance:   AppearanceScreen()
         case .network:      NetworkScreen()
         case .performance:  PerformanceScreen()
+        case .askAI:        AskAIScreen()
         case .status:       StatusScreen()
         case .logs:         LogsScreen()
         case .models:
             if let id = services.modelDetailID {
-                ModelSettingsScreen(modelID: id)
+                ModelSettingsScreen(modelID: id, vm: services.modelSettingsVM(for: id))
             } else {
                 ModelsScreen()
             }
@@ -176,12 +249,16 @@ private struct UpdateConfirmationSheet: View {
                 Text(String(localized: "update.confirm.title",
                             defaultValue: "oMLX \(update.version) is available",
                             comment: "Update confirmation sheet title; placeholder is the version"))
-                    .font(.omlxText(17, weight: .semibold))
+                    .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Text(String(localized: "update.confirm.subtitle",
-                            defaultValue: "Review the release notes before downloading and relaunching.",
-                            comment: "Subtitle for the update confirmation sheet"))
-                    .font(.omlxText(12))
+                Text(isStaged
+                     ? String(localized: "update.confirm.subtitle_ready",
+                              defaultValue: "The update is downloaded. Review the release notes before relaunching.",
+                              comment: "Subtitle for the update confirmation sheet when the update is already downloaded")
+                     : String(localized: "update.confirm.subtitle",
+                              defaultValue: "Review the release notes before downloading and relaunching.",
+                              comment: "Subtitle for the update confirmation sheet"))
+                    .font(.omlxText(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.textSecondary)
             }
             Spacer()
@@ -210,7 +287,7 @@ private struct UpdateConfirmationSheet: View {
                 Text(String(localized: "update.confirm.empty_notes",
                             defaultValue: "This release does not include detailed notes.",
                             comment: "Empty state when a GitHub release has no release notes"))
-                    .font(.omlxText(13))
+                    .font(.omlxText(DesignTokens.FontSize.body))
                     .foregroundStyle(theme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -238,15 +315,24 @@ private struct UpdateConfirmationSheet: View {
     private var footer: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(String(localized: "update.confirm.size",
-                            defaultValue: "Download size: \(update.sizeText ?? "Unknown")",
-                            comment: "Update confirmation download size line; placeholder is a formatted byte size or Unknown"))
-                    .font(.omlxText(11))
+                if let error = updates.lastError {
+                    Text(error)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.redDot)
+                }
+                Text(isStaged
+                     ? String(localized: "update.confirm.downloaded",
+                              defaultValue: "Downloaded and ready to install",
+                              comment: "Update confirmation footer line when the update is already downloaded")
+                     : String(localized: "update.confirm.size",
+                              defaultValue: "Download size: \(update.sizeText ?? "Unknown")",
+                              comment: "Update confirmation download size line; placeholder is a formatted byte size or Unknown"))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                 Text(String(localized: "update.confirm.restart_notice",
                             defaultValue: "oMLX will quit, install the update, and relaunch.",
                             comment: "Notice explaining what happens after confirming an update"))
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
             }
             Spacer()
@@ -277,7 +363,7 @@ private struct UpdateConfirmationSheet: View {
     }
 }
 
-private enum ReleaseNotesBlock: Identifiable {
+enum ReleaseNotesBlock: Identifiable, Equatable {
     case markdown(String)
     case imageGroup([ReleaseNotesImage])
 
@@ -291,47 +377,86 @@ private enum ReleaseNotesBlock: Identifiable {
     }
 }
 
-private struct ReleaseNotesImage: Identifiable, Equatable {
+struct ReleaseNotesImage: Identifiable, Equatable {
     let url: URL
     let alt: String
 
     var id: String { "\(url.absoluteString):\(alt)" }
 }
 
-private enum ReleaseNotesHTML {
-    private static let imageParagraphPattern = #"(?is)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>"#
-    private static let imagePattern = #"(?is)<img\b([^>]*)>"#
-    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(['"])(.*?)\2"#
+enum ReleaseNotesHTML {
+    private static let imageTagPattern = #"(?>(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?)"#
+    private static let paragraphTagPattern = #"(?:[^>"']|"[^"]*"|'[^']*')*"#
+    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*\z|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
+    private static let imagePattern = #"(?is)<img\b(\#(imageTagPattern))>"#
+    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
-        guard let paragraphRegex = try? NSRegularExpression(pattern: imageParagraphPattern) else {
-            return markdownBlocks(raw)
+        let blockRegex = try! NSRegularExpression(pattern: imageBlockPattern)
+        let matches = unfencedRanges(in: raw).flatMap {
+            blockRegex.matches(in: raw, range: NSRange($0, in: raw))
         }
 
         var blocks: [ReleaseNotesBlock] = []
+        var hasImages = false
         var cursor = raw.startIndex
-        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        let matches = paragraphRegex.matches(in: raw, range: fullRange)
 
         for match in matches {
-            guard let matchRange = Range(match.range, in: raw) else { continue }
+            let matchRange = Range(match.range, in: raw)!
             appendMarkdown(String(raw[cursor..<matchRange.lowerBound]), to: &blocks)
 
-            if match.numberOfRanges > 1,
-               let bodyRange = Range(match.range(at: 1), in: raw) {
-                let images = extractImages(from: String(raw[bodyRange]))
-                if images.isEmpty {
-                    appendMarkdown(String(raw[matchRange]), to: &blocks)
-                } else {
-                    blocks.append(.imageGroup(images))
-                }
+            guard let bodyRange = Range(match.range(at: 1), in: raw) ?? Range(match.range(at: 2), in: raw) else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
             }
 
+            guard let images = extractImages(from: String(raw[bodyRange])), !images.isEmpty else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            blocks.append(.imageGroup(images))
+            hasImages = true
             cursor = matchRange.upperBound
         }
 
         appendMarkdown(String(raw[cursor..<raw.endIndex]), to: &blocks)
-        return blocks.isEmpty ? markdownBlocks(raw) : blocks
+        return hasImages ? blocks : markdownBlocks(raw)
+    }
+
+    private static func unfencedRanges(in raw: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var openFence: Substring?
+        var segmentStart = raw.startIndex
+        var lineStart = raw.startIndex
+        while lineStart < raw.endIndex {
+            let lineEnd = raw[lineStart...].firstIndex(where: \.isNewline) ?? raw.endIndex
+            let line = raw[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+            let fence = fenceMarker(line)
+            if let open = openFence {
+                if let fence, fence.first == open.first, fence.count >= open.count, fence.count == line.count {
+                    openFence = nil
+                    segmentStart = lineEnd
+                }
+            } else if let fence {
+                ranges.append(segmentStart..<lineStart)
+                openFence = fence
+            }
+            lineStart = lineEnd == raw.endIndex ? raw.endIndex : raw.index(after: lineEnd)
+        }
+        if openFence == nil {
+            ranges.append(segmentStart..<raw.endIndex)
+        }
+        return ranges
+    }
+
+    private static func fenceMarker(_ line: String) -> Substring? {
+        guard let marker = line.first, marker == "`" || marker == "~" else { return nil }
+        let fence = line.prefix(while: { $0 == marker })
+        guard fence.count >= 3, !line.dropFirst(fence.count).contains(marker) else { return nil }
+        return fence
     }
 
     private static func markdownBlocks(_ raw: String) -> [ReleaseNotesBlock] {
@@ -346,36 +471,38 @@ private enum ReleaseNotesHTML {
         }
     }
 
-    private static func extractImages(from html: String) -> [ReleaseNotesImage] {
-        guard let imageRegex = try? NSRegularExpression(pattern: imagePattern) else { return [] }
+    private static func extractImages(from html: String) -> [ReleaseNotesImage]? {
+        let imageRegex = try! NSRegularExpression(pattern: imagePattern)
         let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        return imageRegex.matches(in: html, range: fullRange).compactMap { match in
-            guard match.numberOfRanges > 1,
-                  let attrsRange = Range(match.range(at: 1), in: html)
-            else { return nil }
+        var images: [ReleaseNotesImage] = []
+        for match in imageRegex.matches(in: html, range: fullRange) {
+            let attrsRange = Range(match.range(at: 1), in: html)!
 
             let attrs = attributes(from: String(html[attrsRange]))
             guard let src = attrs["src"],
-                  let url = URL(string: decodeHTMLEntities(src))
-            else { return nil }
+                  let url = URL(string: decodeHTMLEntities(src)) else { return nil }
 
-            return ReleaseNotesImage(
+            images.append(ReleaseNotesImage(
                 url: url,
                 alt: attrs["alt"].map(decodeHTMLEntities) ?? ""
-            )
+            ))
         }
+        return images
     }
 
     private static func attributes(from raw: String) -> [String: String] {
-        guard let attrRegex = try? NSRegularExpression(pattern: attributePattern) else { return [:] }
+        let attrRegex = try! NSRegularExpression(pattern: attributePattern)
         var attrs: [String: String] = [:]
         let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         for match in attrRegex.matches(in: raw, range: fullRange) {
-            guard match.numberOfRanges > 3,
-                  let keyRange = Range(match.range(at: 1), in: raw),
-                  let valueRange = Range(match.range(at: 3), in: raw)
-            else { continue }
-            attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+            let keyRange = Range(match.range(at: 1), in: raw)!
+
+            for index in 2...4 {
+                guard match.numberOfRanges > index,
+                      let valueRange = Range(match.range(at: index), in: raw) else { continue }
+                attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+                break
+            }
         }
         return attrs
     }
@@ -420,7 +547,7 @@ private struct ReleaseNotesImageGroup: View {
                                 .foregroundStyle(theme.textTertiary)
                             if !image.alt.isEmpty {
                                 Text(image.alt)
-                                    .font(.omlxText(11))
+                                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
                                     .multilineTextAlignment(.center)
                             }
@@ -451,7 +578,6 @@ private struct SettingsSidebar: View {
         List(selection: $selection) {
             Section {
                 SidebarRow(section: .status)
-                SidebarRow(section: .appearance)
                 SidebarRow(section: .server)
                 SidebarRow(section: .network)
                 SidebarRow(section: .performance)
@@ -460,6 +586,14 @@ private struct SettingsSidebar: View {
                 Text(String(localized: "sidebar.group.server",
                             defaultValue: "Server",
                             comment: "Sidebar group heading for server-related screens"))
+            }
+            Section {
+                SidebarRow(section: .appearance)
+                SidebarRow(section: .askAI)
+            } header: {
+                Text(String(localized: "sidebar.group.app",
+                            defaultValue: "App",
+                            comment: "Sidebar group heading for settings stored by the Mac app itself"))
             }
             Section {
                 SidebarRow(section: .models)
@@ -490,7 +624,49 @@ private struct SettingsSidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
+    }
+}
+
+private struct SettingsSearchResults: View {
+    let results: [SettingsSearchEntry]
+    @Binding var selection: String?
+    let activate: (SettingsSearchEntry) -> Void
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(results) { entry in
+                Button {
+                    activate(entry)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.title())
+                            .font(.body)
+                        Text(entry.breadcrumb())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .tag(entry.id)
+                .help("\(entry.title()) — \(entry.breadcrumb())")
+                .accessibilityLabel("\(entry.title()), \(entry.breadcrumb())")
+                .accessibilityIdentifier("settings-search-result-\(entry.id)")
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if results.isEmpty {
+                Text(String(localized: "settings.search.empty", defaultValue: "No settings found",
+                            comment: "Empty state for global settings search results"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding()
+            }
+        }
     }
 }
 
@@ -512,6 +688,9 @@ private struct SidebarRow: View {
 private struct ContentScaffold<Content: View>: View {
     let section: AppSection
     let detailTitle: String?
+    var detailSubtitle: String? = nil
+    /// The screen brings its own ScrollView, e.g. to reset scrolling per page.
+    var ownsScrollView = false
     @ViewBuilder var content: () -> Content
 
     @Environment(\.omlxTheme) private var theme
@@ -527,6 +706,10 @@ private struct ContentScaffold<Content: View>: View {
                     .frame(maxWidth: 720, alignment: .topLeading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.bottom, 18)
+                    .background(theme.windowBg)
+            } else if ownsScrollView {
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .background(theme.windowBg)
             } else {
                 ScrollViewReader { proxy in
@@ -565,6 +748,7 @@ private struct ContentScaffold<Content: View>: View {
             }
         }
         .navigationTitle(titleText)
+        .navigationSubtitle(detailSubtitle ?? "")
         .modifier(ToolbarHeightKeeper())
         .background(theme.windowBg)
     }

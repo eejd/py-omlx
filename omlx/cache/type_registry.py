@@ -20,6 +20,7 @@ from .type_handlers import (
     MiniMaxM3BatchKVCacheHandler,
     MiniMaxM3KVCacheHandler,
     Qwen4BatchQSAKVCacheHandler,
+    Qwen4BatchQSAQuantizedKVCacheHandler,
     Qwen4QSAKVCacheHandler,
     Qwen4QSAQuantizedKVCacheHandler,
     RotatingKVCacheHandler,
@@ -72,6 +73,10 @@ class CacheTypeRegistry:
         # checks the class name first and routes to TQ-specific handling)
         "TurboQuantKVCache": CacheType.KVCACHE,
         "BatchTurboQuantKVCache": CacheType.KVCACHE,
+        "Affine4KVCache": CacheType.KVCACHE,
+        "BatchAffine4KVCache": CacheType.KVCACHE,
+        "Affine8KVCache": CacheType.KVCACHE,
+        "BatchAffine8KVCache": CacheType.KVCACHE,
         # DeepSeek V4 compressed-attention pool. Handlers live in
         # patches/deepseek_v4/cache_handlers.py and register on patch apply.
         "PoolingCache": CacheType.POOLING_CACHE,
@@ -81,6 +86,7 @@ class CacheTypeRegistry:
         "QSAKVCache": CacheType.QWEN4_QSA_KVCACHE,
         "QSAQuantizedKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
+        "BatchQSAQuantizedKVCache": CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE,
     }
 
     # Default handler instance
@@ -275,6 +281,7 @@ def _initialize_default_handlers() -> None:
     CacheTypeRegistry.register(Qwen4QSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAQuantizedKVCacheHandler())
     CacheTypeRegistry.register(Qwen4BatchQSAKVCacheHandler())
+    CacheTypeRegistry.register(Qwen4BatchQSAQuantizedKVCacheHandler())
 
 
 # Initialize handlers when module is imported

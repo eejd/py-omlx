@@ -14,13 +14,13 @@ import json
 import logging
 import os
 import re
-import resource
 import subprocess
 import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
+from .sandbox import limited_python_command
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,22 @@ def _get_imports(prompt: str) -> str:
         if stripped.startswith("import ") or stripped.startswith("from "):
             lines.append(line)
     return "\n".join(lines)
+
+
+def _body_under(prompt: str, body: str) -> str:
+    """Indent a function-body answer to sit under the prompt's signature.
+
+    The first statement belongs at the docstring's indentation, which chat
+    output loses (the detokenizer and response cleanup trim leading spaces).
+    Later lines keep theirs unless the whole body came unindented.
+    """
+    lines = body.split("\n")
+    last = next((line for line in reversed(prompt.split("\n")) if line.strip()), "")
+    pad = last[: len(last) - len(last.lstrip())] or "    "
+    rest = lines[1:]
+    if all(not line.strip() or line[0] not in " \t" for line in rest):
+        rest = [pad + line if line.strip() else line for line in rest]
+    return "\n".join([pad + lines[0].lstrip(), *rest])
 
 
 def _extract_code(response: str, prompt: str) -> str:
@@ -83,18 +99,6 @@ def _extract_code(response: str, prompt: str) -> str:
     return prompt + response
 
 
-def _set_resource_limits():
-    """Set resource limits for subprocess."""
-    try:
-        resource.setrlimit(resource.RLIMIT_AS, (EXEC_MEMORY_LIMIT_BYTES, EXEC_MEMORY_LIMIT_BYTES))
-    except (ValueError, resource.error):
-        pass
-    try:
-        resource.setrlimit(resource.RLIMIT_CPU, (EXEC_TIMEOUT_SECONDS + 5, EXEC_TIMEOUT_SECONDS + 5))
-    except (ValueError, resource.error):
-        pass
-
-
 def _execute_with_tests(code: str, test_code: str, entry_point: str) -> tuple[bool, str]:
     """Execute generated code with test cases.
 
@@ -116,11 +120,12 @@ check({entry_point})
 
     try:
         result = subprocess.run(
-            ["python3", tmp_path],
+            limited_python_command(
+                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
+            ),
             capture_output=True,
             text=True,
             timeout=EXEC_TIMEOUT_SECONDS,
-            preexec_fn=_set_resource_limits,
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
                 "HOME": os.environ.get("HOME", "/tmp"),
@@ -200,7 +205,7 @@ class HumanEvalBenchmark(BaseBenchmark):
 
         # If no function def found, combine prompt + response body
         if "def " not in code:
-            return item["prompt"] + code
+            return item["prompt"] + _body_under(item["prompt"], code)
 
         return code
 

@@ -7,6 +7,7 @@ text processing, content extraction, and format conversion.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,16 +50,18 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
     extract_text_content,
+    find_lone_surrogate,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
     uses_native_reasoning_content,
 )
 from omlx.exceptions import InvalidRequestError
-from omlx.model_settings import ModelSettings
+from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
 
 
 class TestReasoningEffortChatTemplateKwargs:
@@ -83,6 +86,38 @@ class TestReasoningEffortChatTemplateKwargs:
 
         assert merged == {"reasoning_effort": 0.9}
         assert isinstance(merged["reasoning_effort"], float)
+
+    @pytest.mark.parametrize("effort", ["none", " Off "])
+    def test_off_effort_disables_thinking_and_keeps_effort(self, effort):
+        assert merge_reasoning_effort_chat_template_kwargs(None, effort) == {
+            "enable_thinking": False,
+            "reasoning_effort": effort,
+        }
+
+    def test_explicit_enable_thinking_wins_over_none_effort(self):
+        merged = merge_reasoning_effort_chat_template_kwargs(
+            {"enable_thinking": True}, "none"
+        )
+
+        assert merged == {"enable_thinking": True, "reasoning_effort": "none"}
+
+    def test_explicit_template_effort_wins_over_none_effort(self):
+        merged = merge_reasoning_effort_chat_template_kwargs(
+            {"reasoning_effort": "low"}, "none"
+        )
+
+        assert merged == {"reasoning_effort": "low"}
+
+    def test_forced_enable_thinking_keeps_none_effort(self):
+        settings = ModelSettings(
+            enable_thinking=True, forced_ct_kwargs=["enable_thinking"]
+        )
+
+        merged = merge_chat_template_request_kwargs(
+            settings, merge_reasoning_effort_chat_template_kwargs(None, "none")
+        )
+
+        assert merged == {"enable_thinking": True, "reasoning_effort": "none"}
 
 
 class TestCleanOutputText:
@@ -230,6 +265,23 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
         assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
         assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+
+    def test_tokenizer_limits_removal_to_its_own_special_tokens(self):
+        qwen = SimpleNamespace(
+            all_special_tokens=["<|im_end|>", "<think>", "</think>"],
+            added_tokens_decoder={
+                1: SimpleNamespace(content="<|im_start|>", special=True),
+                2: SimpleNamespace(content="<tool_call>", special=True),
+            },
+        )
+        text = r"<|im_start|><think>r</think><tool_call>(?P<s>\d+) [CLS]<|im_end|>"
+        assert clean_special_tokens(text, qwen) == (
+            r"<think>r</think><tool_call>(?P<s>\d+) [CLS]"
+        )
+        mistral = SimpleNamespace(
+            all_special_tokens=["<s>", "</s>"], added_tokens_decoder=lambda: {}
+        )
+        assert clean_special_tokens("<s>hi <pad></s>", mistral) == "hi <pad>"
 
 
 class TestExtractTextContent:
@@ -465,6 +517,32 @@ class TestExtractTextContent:
         assert result[0]["role"] == "system"
         assert result[0]["content"] == "You are a coding assistant."
 
+    @pytest.mark.parametrize(
+        "extract", [extract_text_content, extract_multimodal_content]
+    )
+    def test_native_tool_results_follow_tool_call_order(self, extract):
+        """Tool results are rendered in the order of the assistant's tool_calls."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        calls = [
+            {"id": tid, "function": {"name": "read", "arguments": "{}"}}
+            for tid in ("call_a", "call_b")
+        ]
+        messages = [
+            Message(role="assistant", content="", tool_calls=calls),
+            Message(role="tool", tool_call_id="call_b", content="B"),
+            Message(role="tool", tool_call_id="call_a", content="A"),
+        ]
+
+        result = extract(messages, tokenizer=NativeToolTokenizer())
+
+        assert [(msg["tool_call_id"], msg["content"]) for msg in result[1:]] == [
+            ("call_a", "A"),
+            ("call_b", "B"),
+        ]
+
 
 class TestExtractTextContentReasoningReconstruction:
     """Tests that extract_text_content reassembles <think> from reasoning_content.
@@ -528,6 +606,16 @@ class TestExtractTextContentReasoningReconstruction:
         result = extract_text_content(messages)
         assert len(result) == 1
         assert result[0]["content"] == "A"
+
+    def test_inline_thinking_matching_reasoning_is_not_duplicated(self):
+        messages = [
+            Message(
+                role="assistant", reasoning_content="R", content="<think>R</think>A"
+            ),
+        ]
+        result = extract_text_content(messages)
+        assert len(result) == 1
+        assert result[0]["content"] == "<think>R</think>A"
 
 
 class TestExtractTextContentNativeReasoningContent:
@@ -636,6 +724,17 @@ class TestExtractTextContentNativeReasoningContent:
         assert result[0]["content"] == "A"
         assert result[0]["reasoning_content"] == "R"
 
+    def test_native_mode_does_not_duplicate_inline_thinking(self):
+        messages = [
+            Message(
+                role="assistant", reasoning_content="R", content="<think>R</think>A"
+            ),
+        ]
+        result = extract_text_content(messages, native_reasoning_content=True)
+        assert len(result) == 1
+        assert result[0]["content"] == "A"
+        assert result[0]["reasoning_content"] == "R"
+
 
 class TestUsesNativeReasoningContent:
     def test_detects_minimax_m3_by_config_type(self):
@@ -653,14 +752,15 @@ class TestUsesNativeReasoningContent:
             preserve_thinking_default=True,
         )
 
-    def test_detects_muse_glimmer(self):
+    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
+    def test_detects_muse_family(self, model_type):
         assert uses_native_reasoning_content(
             "any-name",
-            config_model_type="muse_glimmer",
+            config_model_type=model_type,
         )
         assert uses_native_reasoning_content(
             "any-name",
-            engine_model_type="muse_glimmer",
+            engine_model_type=model_type,
         )
 
     def test_plain_model_is_not_native(self):
@@ -679,6 +779,14 @@ class TestUsesNativeReasoningContent:
             "any-name",
             config_model_type="deepseek_v3",
         )
+
+    @pytest.mark.parametrize("key", ["config_model_type", "engine_model_type"])
+    def test_detects_glm5_next(self, key):
+        assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
+
+    @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
+    def test_detects_mimo_v2_family(self, model_type):
+        assert uses_native_reasoning_content("any-name", config_model_type=model_type)
 
 
 class TestConvertAnthropicToInternal:
@@ -894,6 +1002,44 @@ class TestConvertAnthropicToInternal:
         assert result[1]["role"] == "tool"
         assert result[1]["tool_call_id"] == "toolu_123"
         assert result[1]["content"] == "The weather is sunny"
+
+    def test_native_tool_results_follow_tool_call_order(self):
+        """Each run of tool results follows its own turn's tool_calls order."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        def turn(call_ids, result_ids):
+            return [
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id=tid, name="read", input={})
+                        for tid in call_ids
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(tool_use_id=tid, content=tid.upper())
+                        for tid in result_ids
+                    ],
+                ),
+            ]
+
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=turn(["a", "b"], ["b", "a"]) + turn(["c", "d"], ["d", "x", "c"]),
+        )
+
+        result = convert_anthropic_to_internal(request, tokenizer=NativeToolTokenizer())
+
+        assert [
+            (msg["tool_call_id"], msg["content"])
+            for msg in result
+            if msg["role"] == "tool"
+        ] == [("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("x", "X")]
 
     def test_tool_result_with_image_preserve_images_nonnative(self):
         """Images in tool_result content are preserved when preserve_images=True (non-native path)."""
@@ -1257,6 +1403,28 @@ class TestConvertAnthropicToInternal:
         content = result[0]["content"]
         assert "Please read this:" in content
         assert "Doc content here" in content
+
+    @pytest.mark.parametrize(
+        "content, partial",
+        [
+            ("1, 2, 3,", True),
+            ("", False),
+            ([ContentBlockToolUse(id="toolu_1", name="count", input={})], False),
+        ],
+    )
+    def test_trailing_assistant_prefill(self, content, partial):
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(role="user", content="Count from 1."),
+                AnthropicMessage(role="assistant", content=content),
+            ],
+        )
+
+        result = convert_anthropic_to_internal(request)
+
+        assert result[-1].get("partial", False) is partial
 
 
 class TestConvertAnthropicToInternalNativeReasoning:
@@ -2256,6 +2424,15 @@ class TestPrepareSystemMessagesForTemplate:
                     raise ValueError("tool result must match a tool call")
             return super().apply_chat_template(messages, **kwargs)
 
+    class LeadingSystemOnlyTokenizer(PreserveTokenizer):
+        chat_template = "leading-system-only"
+
+        def apply_chat_template(self, messages, **kwargs):
+            for index, message in enumerate(messages):
+                if message["role"] == "system" and index > 0:
+                    raise ValueError("System message must be at the beginning.")
+            return super().apply_chat_template(messages, **kwargs)
+
     class UserOnlyMidSystemTokenizer(PreserveTokenizer):
         chat_template = "user-only-mid-system"
 
@@ -2292,6 +2469,38 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["user", "system"]
         assert result[1]["content"] == "Plan mode"
+
+    def test_declared_support_keeps_later_system_messages_in_place(self):
+        tokenizer = self.ErrorTokenizer()
+        tokenizer._omlx_supports_mid_system_messages = True
+        messages = [
+            {"role": "system", "content": "Leading"},
+            {"role": "user", "content": "fix the bug"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "function": {"name": "Read", "arguments": {}}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "print('hi')"},
+            {"role": "system", "content": "hook context"},
+            {"role": "assistant", "content": "Done"},
+            {"role": "system", "content": "reminder"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:,"}},
+                    {"type": "text", "text": "Next"},
+                ],
+            },
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages, tokenizer, unsupported_mid_system_policy="user_note_safe"
+        )
+
+        assert result == messages
 
     def test_explicit_capability_overrides_marker_order_false_positive(self):
         messages = [
@@ -2355,6 +2564,24 @@ class TestPrepareSystemMessagesForTemplate:
         )
 
         assert [m["role"] for m in result] == ["user", "system", "assistant"]
+
+    def test_preserves_system_between_assistant_and_user_turns(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "system", "content": "Output style changed"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+        assert (
+            prepare_system_messages_for_template(messages, self.PreserveTokenizer())
+            == messages
+        )
+
+        fallback = prepare_system_messages_for_template(
+            messages, self.UserOnlyMidSystemTokenizer()
+        )
+        assert [m["role"] for m in fallback] == ["system", "user", "assistant", "user"]
 
     def test_preserves_between_system_after_tool_when_exact_probe_passes(self):
         messages = [
@@ -2429,12 +2656,13 @@ class TestPrepareSystemMessagesForTemplate:
         )
 
         assert [message["role"] for message in result] == [
-            "system",
             "user",
             "assistant",
             "tool",
+            "user",
             "assistant",
         ]
+        assert result[3]["content"] == "[System note]\nRuntime tip\n[/System note]"
         tokenizer.apply_chat_template(result)
 
     def test_merges_consecutive_tail_systems_in_place_when_preserved(self):
@@ -2581,6 +2809,203 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["system", "user", "assistant", "tool"]
 
+    @staticmethod
+    def _tool_turn(call_id: str, result: str) -> list[dict]:
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "Read", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": result},
+        ]
+
+    def test_user_note_policy_adds_user_note_after_tail_tool_result(self):
+        messages = [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "Fix the bug."},
+            *self._tool_turn("c0", "print('hi')"),
+            {"role": "system", "content": "PostToolUse hook: lint passed"},
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages,
+            self.LeadingSystemOnlyTokenizer(),
+            unsupported_mid_system_policy="user_note_safe",
+        )
+
+        assert [m["role"] for m in result] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "user",
+        ]
+        assert result[0]["content"] == "You are an agent."
+        assert result[3]["content"] == "print('hi')"
+        assert result[4]["content"] == (
+            "[System note]\nPostToolUse hook: lint passed\n[/System note]"
+        )
+
+    def test_user_note_policy_adds_user_note_between_tool_result_and_assistant(
+        self,
+    ):
+        messages = [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "Fix the bug."},
+            *self._tool_turn("c0", "print('hi')"),
+            {"role": "system", "content": "PostToolUse hook: lint passed"},
+            {"role": "assistant", "content": "Done."},
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages,
+            self.LeadingSystemOnlyTokenizer(),
+            unsupported_mid_system_policy="user_note_safe",
+        )
+
+        assert [m["role"] for m in result] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "user",
+            "assistant",
+        ]
+        assert result[0]["content"] == "You are an agent."
+        assert result[4]["content"] == (
+            "[System note]\nPostToolUse hook: lint passed\n[/System note]"
+        )
+
+    def test_user_note_policy_refuses_system_between_tool_results(self):
+        messages = [
+            {"role": "user", "content": "Read both files."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c0", "function": {"name": "Read", "arguments": {}}},
+                    {"id": "c1", "function": {"name": "Read", "arguments": {}}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c0", "content": "a"},
+            {"role": "system", "content": "Runtime tip"},
+            {"role": "tool", "tool_call_id": "c1", "content": "b"},
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages,
+            self.LeadingSystemOnlyTokenizer(),
+            unsupported_mid_system_policy="user_note_safe",
+        )
+
+        assert [m["role"] for m in result] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+        ]
+        assert result[0]["content"] == "Runtime tip"
+
+    def test_system_note_after_tool_result_keeps_prompt_append_only(self):
+        tokenizer = self.LeadingSystemOnlyTokenizer()
+
+        def conversation(turns):
+            messages = [
+                {"role": "system", "content": "You are an agent."},
+                {"role": "user", "content": "Fix the bug."},
+            ]
+            for turn in range(turns):
+                messages.extend(self._tool_turn(f"c{turn}", f"result {turn}"))
+                messages.append(
+                    {"role": "system", "content": f"PostToolUse hook note {turn}"}
+                )
+            return messages
+
+        prompts = [
+            tokenizer.apply_chat_template(
+                prepare_system_messages_for_template(
+                    conversation(turns),
+                    tokenizer,
+                    unsupported_mid_system_policy="user_note_safe",
+                )
+            )
+            for turns in (1, 2, 3)
+        ]
+
+        assert prompts[0].startswith("system:You are an agent.\nuser:Fix the bug.")
+        for earlier, later in zip(prompts, prompts[1:]):
+            assert later.startswith(earlier)
+
+    def test_anthropic_system_message_after_tool_result_keeps_prompt_append_only(
+        self,
+    ):
+        tokenizer = self.LeadingSystemOnlyTokenizer()
+        tokenizer.has_tool_calling = True
+
+        def request(turns):
+            messages = [{"role": "user", "content": "Fix the bug."}]
+            for turn in range(turns):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": f"t{turn}",
+                                "name": "Read",
+                                "input": {"file_path": "a.py"},
+                            }
+                        ],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": f"t{turn}",
+                                "content": f"result {turn}",
+                            }
+                        ],
+                    }
+                )
+                messages.append(
+                    {"role": "system", "content": f"PostToolUse hook note {turn}"}
+                )
+            return MessagesRequest(
+                model="claude-3",
+                max_tokens=1024,
+                system="You are Claude Code.",
+                messages=messages,
+            )
+
+        prompts = []
+        for turns in (1, 2, 3):
+            messages = convert_anthropic_to_internal(
+                request(turns),
+                tokenizer=tokenizer,
+                consolidate_system_messages=False,
+            )
+            prepared = prepare_system_messages_for_template(
+                messages,
+                tokenizer,
+                unsupported_mid_system_policy="user_note_safe",
+            )
+            prompts.append(tokenizer.apply_chat_template(prepared))
+
+        assert prompts[0].startswith("system:You are Claude Code.\nuser:")
+        for earlier, later in zip(prompts, prompts[1:]):
+            assert later.startswith(earlier)
+
     def test_user_note_policy_refuses_multimodal_user_target(self):
         messages = [
             {
@@ -2706,6 +3131,95 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert after_user is True
         assert after_tool is False
+
+    def test_budget_marker_system_after_tool_result_keeps_prompt_append_only(self):
+        tokenizer = self.UserOnlyMidSystemTokenizer()
+
+        def conversation(turns):
+            messages = [
+                {"role": "system", "content": "You are an agent."},
+                {"role": "user", "content": "Fix the bug."},
+            ]
+            for turn in range(turns):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"c{turn}",
+                                "type": "function",
+                                "function": {"name": "Read", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": f"c{turn}",
+                        "content": f"result {turn}",
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            f"<total_tokens>{150000 - 1000 * turn} tokens left"
+                            "</total_tokens>"
+                        ),
+                    }
+                )
+            return messages
+
+        prompts = [
+            tokenizer.apply_chat_template(
+                prepare_system_messages_for_template(
+                    conversation(turns),
+                    tokenizer,
+                    unsupported_mid_system_policy="user_note_safe",
+                )
+            )
+            for turns in (1, 2, 3)
+        ]
+
+        for earlier, later in zip(prompts, prompts[1:]):
+            assert later.startswith(earlier)
+
+    def test_strips_marker_appended_to_leading_system(self):
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are an agent."
+                    "\n\n<total_tokens>150000 tokens left</total_tokens>"
+                ),
+            },
+            {"role": "user", "content": "Hello"},
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages, self.PreserveTokenizer()
+        )
+
+        assert result[0]["content"] == "You are an agent."
+
+    def test_drops_marker_only_system_even_when_template_preserves_it(self):
+        messages = [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "system",
+                "content": "<total_tokens>42 tokens left</total_tokens>",
+            },
+        ]
+
+        result = prepare_system_messages_for_template(
+            messages, self.PreserveTokenizer()
+        )
+
+        assert [message["role"] for message in result] == ["system", "user"]
+        assert result[0]["content"] == "You are an agent."
 
 
 class TestMergeConsecutiveRoles:
@@ -2981,6 +3495,40 @@ class TestExtractMultimodalContent:
         assert "success" in result[0]["content"]
         assert isinstance(result[0]["content"], str)
 
+    def test_tool_result_images_follow_the_tool_run_as_user_message(self):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        ids = ("a", "b")
+        calls = [
+            {"id": tid, "function": {"name": "shot", "arguments": "{}"}} for tid in ids
+        ]
+        images = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tid}"}}
+            for tid in ids
+        ]
+        messages = [
+            Message(role="assistant", content="", tool_calls=calls),
+            *(
+                Message(
+                    role="tool",
+                    tool_call_id=tid,
+                    content=[{"type": "text", "text": tid}, image],
+                )
+                for tid, image in zip(ids, images)
+            ),
+            Message(role="user", content="What changed?"),
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+
+        assert [msg["role"] for msg in result] == ["assistant", "tool", "tool", "user"]
+        assert [msg["content"] for msg in result[1:3]] == ["a", "b"]
+        assert result[3]["content"] == [
+            *images,
+            {"type": "text", "text": "What changed?"},
+        ]
+
     def test_converts_input_text_and_input_image(self):
         """Responses-style input_text/input_image should normalize for VLM."""
         messages = [
@@ -3066,6 +3614,26 @@ class TestExtractMultimodalContent:
             "image_url": {"url": "data:image/png;base64,abc"},
         }
 
+    def test_converts_hf_image_part_with_data_uri(self):
+        """{"type": "image", "image": "<data URI>"} keeps the image (#5471)."""
+        message = Message(
+            role="user",
+            content=[
+                {"type": "text", "text": "What color is this image?"},
+                {"type": "image", "image": "data:image/png;base64,abc"},
+            ],
+        )
+
+        result = extract_multimodal_content([message])
+
+        assert result[0]["content"] == [
+            {"type": "text", "text": "What color is this image?"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,abc"},
+            },
+        ]
+
     def test_image_url_missing_url_dropped(self):
         """image_url item with no extractable URL should be dropped."""
         parts = _extract_multimodal_content_list(
@@ -3136,10 +3704,12 @@ class TestExtractMultimodalContent:
         assert parts[0]["input_audio"]["format"] == "wav"
 
     @pytest.mark.parametrize("part_type", ["video_url", "input_video"])
-    def test_video_input_is_preserved(self, part_type):
-        parts = _extract_multimodal_content_list(
-            [{"type": part_type, part_type: {"url": "data:video/mp4;base64,AA=="}}]
-        )
+    @pytest.mark.parametrize(
+        "value", [{"url": "data:video/mp4;base64,AA=="}, "data:video/mp4;base64,AA=="]
+    )
+    def test_video_input_is_preserved(self, part_type, value):
+        message = Message(role="user", content=[{"type": part_type, part_type: value}])
+        parts = _extract_multimodal_content_list(message.content)
 
         assert parts == [
             {
@@ -3464,6 +4034,29 @@ class TestDropVoidAssistantMessages:
         assert "hello" in result[0]["content"]
         assert "world" in result[0]["content"]
 
+    def test_multimodal_void_drop_then_merge_consecutive_users(self):
+        """The VLM path must also merge users left adjacent by the drop."""
+        msgs = [
+            Message(
+                role="user",
+                content=[
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "data:,a"}},
+                ],
+            ),
+            Message(role="assistant", content=""),
+            Message(role="user", content="world"),
+        ]
+        result = extract_multimodal_content(msgs)
+        assert len(result) == 1
+        assert result[0]["role"] == "user"
+        assert [p["type"] for p in result[0]["content"]] == [
+            "text",
+            "image_url",
+            "text",
+        ]
+        assert result[0]["content"][2]["text"] == "world"
+
     def test_multiple_void_assistants_merge_surrounding_users(self):
         """Multiple void assistants should be dropped and adjacent users merged."""
         msgs = [
@@ -3671,3 +4264,13 @@ class TestCacheReasoningOutput:
             )
             is False
         )
+
+
+class TestFindLoneSurrogate:
+    def test_reports_lone_surrogate_path_and_accepts_paired(self):
+        part = {"type": "text", "text": "hi \U0001f600"}
+        body = {"messages": [{"content": [part]}]}
+        assert find_lone_surrogate(body) is None
+
+        part["text"] = "hi \ud83d"
+        assert find_lone_surrogate(body) == "messages[0].content[0].text"

@@ -35,7 +35,7 @@ from .planner import (
     ModelLayout,
     NodeBudget,
     PlanningError,
-    inspect_safetensors_layout,
+    complete_model_layout,
     plan_hybrid,
 )
 
@@ -254,7 +254,7 @@ def _closest_failure(
     amount = shortfall / 1024**3
     topology = "one Mac" if used == 1 else f"a {used}-Mac {strategy} plan"
     reason = (
-        f"Needs at least {amount:.1f} GiB more usable model memory for "
+        f"Needs at least {amount:.1f} GB more usable model memory for "
         f"{topology} at the minimum {_MIN_CONTEXT_TOKENS:,}-token context."
     )
     return reason, shortfall, strategy, used
@@ -527,7 +527,7 @@ def assess_model_path(
 
     root = Path(model_path)
     try:
-        layout = inspect_safetensors_layout(root)
+        layout = complete_model_layout(root)
     except (PlanningError, OSError, ValueError) as exc:
         return ModelFit(
             model_id=root.name,

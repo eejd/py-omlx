@@ -17,16 +17,22 @@ LAYER_TYPES = ["KVCache", "ArraysCache"]
 
 
 class _HybridModel:
-    def __init__(self):
+    def __init__(self, recurrent_arrays=2):
         self.layers = [MagicMock(), MagicMock()]
+        self.recurrent_arrays = recurrent_arrays
 
     def make_cache(self):
         from mlx_lm.models.cache import ArraysCache, KVCache
 
-        return [KVCache(), ArraysCache(size=2)]
+        return [KVCache(), ArraysCache(size=self.recurrent_arrays)]
 
 
-def _hybrid_extracted(token_count: int, recurrent_value: float):
+def _hybrid_extracted(token_count: int, recurrent_value: float, recurrent_arrays=2):
+    # LFM2 short-conv layers hold only the conv state (ArraysCache(size=1)).
+    recurrent_state = (
+        mx.full((1, 3, 8), recurrent_value),
+        mx.full((1, 2, 4, 8), recurrent_value),
+    )[:recurrent_arrays]
     return [
         {
             "state": (
@@ -38,10 +44,7 @@ def _hybrid_extracted(token_count: int, recurrent_value: float):
             "meta_state": (token_count,),
         },
         {
-            "state": (
-                mx.full((1, 3, 8), recurrent_value),
-                mx.full((1, 2, 4, 8), recurrent_value),
-            ),
+            "state": recurrent_state,
             "class_name": "ArraysCache",
             "cache_type": "ArraysCache",
             "meta_state": (),
@@ -728,7 +731,7 @@ def test_scheduler_exact_split_hit_reprefills_only_last_block():
     scheduler.block_aware_cache.fetch_cache.return_value = (table, [])
     scheduler.block_aware_cache.reconstruct_cache.return_value = ["restored"]
 
-    request = MagicMock()
+    request = MagicMock(bypass_prefix_cache=False)
     request.request_id = "exact-hit"
     request.prompt_token_ids = list(range(12))
     request.vlm_extra_keys_for_cache = None
@@ -742,7 +745,111 @@ def test_scheduler_exact_split_hit_reprefills_only_last_block():
     assert request.cached_tokens == 8
     assert request.remaining_tokens == [8, 9, 10, 11]
     scheduler.paged_cache_manager.free_block.assert_called_once_with(3)
-    scheduler.block_aware_cache.reconstruct_cache.assert_called_once_with(table)
+    scheduler.block_aware_cache.reconstruct_cache.assert_called_once_with(
+        table, promote_to_hot_cache=True
+    )
+
+
+def test_scheduler_restores_system_tail_when_longer_match_has_no_sidecar(tmp_path):
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=100,
+        model_name="hybrid-model",
+        initial_blocks=100,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=100 * 1024**2,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    paged.set_paged_ssd_cache_manager(ssd)
+    boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    signature = ssd.gdn_cache_signature_for(
+        model_name="hybrid-model",
+        num_layers=2,
+        block_size=BLOCK_SIZE,
+        layer_cache_types=LAYER_TYPES,
+    )
+
+    def store(request_id, tokens, boundaries, **flags):
+        for token_count in boundaries:
+            extracted = _hybrid_extracted(token_count, float(token_count))
+            assert boundary.save(
+                request_id,
+                token_count,
+                [MagicMock()],
+                lambda _snapshot, extracted=extracted: (extracted, None),
+            )
+        stored = prefix.store_cache(
+            request_id,
+            tokens,
+            _hybrid_extracted(len(tokens), float(len(tokens))),
+            boundary_snapshots=_BoundarySnapshotProvider(
+                boundary, request_id, boundaries[:-1], {}, paged_ssd_manager=ssd
+            ),
+            **flags,
+        )
+        paged.release_for_eviction(stored.block_ids)
+        return _block_hashes(prefix, stored)
+
+    try:
+        conversation = list(range(20))
+        for block_hash in store("conversation", conversation, [4, 8, 12, 16, 20]):
+            assert ssd.forget_gdn_checkpoint(block_hash, signature)
+        prefix.fetch_cache("system", conversation[:12], record_stats=False)
+        store(
+            "system",
+            conversation[:13],
+            [13],
+            _store_tail_terminal=True,
+            _store_shared_tail=True,
+        )
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.model = _HybridModel()
+        scheduler.config = SchedulerConfig(
+            paged_cache_block_size=BLOCK_SIZE,
+            gdn_ssd_split_enabled=True,
+        )
+        scheduler._prefix_cache_prepared = set()
+        scheduler._gdn_split_active = MagicMock(return_value=True)
+        scheduler._bypass_hot_cache_under_pressure = MagicMock(return_value=False)
+        scheduler._log_prefix_divergence = MagicMock()
+        scheduler._try_specprefill_scoring = MagicMock()
+        scheduler.paged_cache_manager = paged
+        scheduler.block_aware_cache = prefix
+
+        request = MagicMock(bypass_prefix_cache=False)
+        request.request_id = "new-context"
+        request.prompt_token_ids = conversation + [90, 91]
+        request.system_prefix_end = 13
+        request.vlm_extra_keys_for_cache = None
+        request.vlm_extra_key_token_start_for_cache = None
+        request.vlm_extra_key_ranges_for_cache = None
+
+        scheduler._prepare_prefix_cache_for_request(request)
+
+        assert request.cached_tokens == 13
+        assert {
+            block_id
+            for block_id, block in paged.allocated_blocks.items()
+            if block.ref_count > 0 and not block.is_null
+        } == set(request.block_table.block_ids)
+    finally:
+        boundary.shutdown()
+        ssd.close()
 
 
 def test_split_restore_retries_legacy_candidate_at_the_same_endpoint(tmp_path):
@@ -996,7 +1103,8 @@ def test_split_restore_retry_budget_is_one_per_block(tmp_path):
         ssd.close()
 
 
-def test_split_store_persists_tail_sidecar_and_restores(tmp_path):
+@pytest.mark.parametrize("recurrent_arrays", [2, 1])
+def test_split_store_persists_tail_sidecar_and_restores(tmp_path, recurrent_arrays):
     """A tail block commits its own sidecar and restores the whole prompt."""
     cache_dir = tmp_path / "cache"
     paged = PagedCacheManager(
@@ -1016,7 +1124,7 @@ def test_split_store_persists_tail_sidecar_and_restores(tmp_path):
     )
     boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
     prefix = BlockAwarePrefixCache(
-        model=_HybridModel(),
+        model=_HybridModel(recurrent_arrays),
         paged_cache_manager=paged,
         paged_ssd_cache_manager=ssd,
         gdn_ssd_split_enabled=True,
@@ -1026,7 +1134,9 @@ def test_split_store_persists_tail_sidecar_and_restores(tmp_path):
     try:
         request_id = "tail-request"
         for token_count in (4, 8, 11):
-            extracted = _hybrid_extracted(token_count, float(token_count))
+            extracted = _hybrid_extracted(
+                token_count, float(token_count), recurrent_arrays
+            )
             assert boundary.save(
                 request_id,
                 token_count,
@@ -1045,7 +1155,7 @@ def test_split_store_persists_tail_sidecar_and_restores(tmp_path):
         stored = prefix.store_cache(
             request_id,
             tokens,
-            _hybrid_extracted(11, 11.0),
+            _hybrid_extracted(11, 11.0, recurrent_arrays),
             boundary_snapshots=provider,
             _store_tail_terminal=True,
         )
@@ -1067,6 +1177,7 @@ def test_split_store_persists_tail_sidecar_and_restores(tmp_path):
         restored = prefix.reconstruct_cache(hit_table)
         assert restored is not None
         assert restored[0].keys_and_values()[0].shape[2] == 11
+        assert len(restored[1].cache) == recurrent_arrays
         assert float(restored[1].cache[0][0, 0, 0]) == pytest.approx(11.0)
         assert (
             prefix.get_stats_dict()["gdn_last_restore"]["chosen_endpoint_tokens"] == 11

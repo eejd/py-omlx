@@ -48,10 +48,13 @@ The patch is intentionally limited to ``mlx_lm.models.qwen3_5``; mlx-vlm's
 
 from __future__ import annotations
 
+import copy
 import logging
+from types import SimpleNamespace
 from typing import Any, Optional
 
-from ..dflash_lifecycle import get_dflash_guard_base, set_dflash_guard_base
+from mlx_lm.models.base import gather_last_axis
+
 from . import prompt_priming
 
 logger = logging.getLogger(__name__)
@@ -59,10 +62,9 @@ logger = logging.getLogger(__name__)
 def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
     """True iff ``cls.<attr>`` is the function we previously installed.
 
-    Used as a self-healing idempotency check: when another patch (e.g.
-    dflash's speculative hook) overwrites ``__call__`` between two
-    Lightning MTP loads in the same process, the marker disappears and the
-    caller knows to re-apply. Reading from ``cls.__dict__`` instead of
+    Used as a self-healing idempotency check: when another patch overwrites
+    ``__call__`` between two Lightning MTP loads in the same process, the
+    marker disappears and the caller knows to re-apply. Reading from ``cls.__dict__`` instead of
     ``getattr`` avoids resolving inherited attributes — only what is
     actually defined on this class counts.
     """
@@ -76,8 +78,8 @@ def apply() -> bool:
     Self-healing. Each sub-patcher decides for itself whether the class
     still carries our installed method (marker-based identity check)
     and re-applies if something has clobbered it since the last call.
-    No module-level "patched once" flag so dflash → mtp transitions in
-    the same process re-establish ownership (issue #1388).
+    No module-level "patched once" flag so a later load in the same process
+    re-establishes ownership (issue #1388).
     """
     try:
         from mlx_lm.models import qwen3_5 as q35
@@ -133,6 +135,12 @@ def _patch_text_model_args(q35: Any) -> None:
         instance.mtp_num_hidden_layers = int(
             params.get("mtp_num_hidden_layers", 0) or 0
         )
+        raw_mtp_exp = params.get("mtp_num_experts", None)
+        instance.mtp_num_experts = int(raw_mtp_exp) if raw_mtp_exp is not None else None
+        raw_mtp_topk = params.get("mtp_num_experts_per_tok", None)
+        instance.mtp_num_experts_per_tok = (
+            int(raw_mtp_topk) if raw_mtp_topk is not None else None
+        )
         return instance
 
     args_cls.from_dict = classmethod(patched_from_dict)
@@ -173,8 +181,15 @@ def _register_mtp_classes(q35: Any) -> None:
             self.post_attention_layernorm = nn.RMSNorm(
                 args.hidden_size, eps=args.rms_norm_eps
             )
-            if args.num_experts > 0:
-                self.mlp = SparseMoeBlock(args)
+            mtp_exp = getattr(args, "mtp_num_experts", None)
+            eff_exp = int(mtp_exp) if mtp_exp is not None else args.num_experts
+            if eff_exp > 0:
+                mtp_args = copy.copy(args)
+                mtp_args.num_experts = eff_exp
+                mtp_topk = getattr(args, "mtp_num_experts_per_tok", None)
+                if mtp_topk is not None:
+                    mtp_args.num_experts_per_tok = int(mtp_topk)
+                self.mlp = SparseMoeBlock(mtp_args)
             else:
                 self.mlp = MLP(args.hidden_size, args.intermediate_size)
 
@@ -239,15 +254,6 @@ def _patch_gated_delta_net(q35: Any) -> None:
     cls = q35.GatedDeltaNet
     if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
-
-    # dflash coexistence (issue #2972): if the dflash batch-cache guard owns
-    # ``cls.__call__``, do not clobber it — that silently strips the resident
-    # DFlash engine's speculative hook and its generations degenerate into
-    # repetition loops. Instead install our body as the guard's fallback
-    # base: dflash traffic keeps its hook, MTP/batched traffic gets ours.
-    dflash_base = get_dflash_guard_base(cls)
-    if getattr(dflash_base, "_omlx_mtp_call_marker", False):
-        return  # our body already sits under the dflash guard
 
     import mlx.core as mx
     import mlx.nn as nn
@@ -365,12 +371,7 @@ def _patch_gated_delta_net(q35: Any) -> None:
 
     cls._process_chunk = _process_chunk
     __call__._omlx_mtp_call_marker = True
-    if dflash_base is not None:
-        # Compose with the armed dflash guard instead of replacing it
-        # (issue #2972): our body becomes the guard's fallback base.
-        set_dflash_guard_base(cls, __call__)
-    else:
-        cls.__call__ = __call__
+    cls.__call__ = __call__
 
 
 # ---------------------------------------------------------------------------
@@ -386,11 +387,9 @@ def _patch_decoder_layer(q35: Any) -> None:
         if self.is_linear:
             h_in = self.input_layernorm(x)
             # n_confirmed is an MTP draft/verify concern and is always 0 on
-            # the stock and DFlash forward paths. Forward it only when it
-            # actually splits the sequence, so linear_attn implementations
-            # that don't accept the kwarg keep working — DFlash replaces
-            # linear_attn.__call__ with a hook that has no n_confirmed param.
-            # Mirrors the conditional in batch_generator._call_backbone.
+            # stock forwards. Forward it only when it actually splits the
+            # sequence, so linear_attn implementations without the kwarg keep
+            # working. Mirrors the conditional in batch_generator._call_backbone.
             if n_confirmed:
                 r = self.linear_attn(h_in, mask, cache, n_confirmed=n_confirmed)
             else:
@@ -423,23 +422,71 @@ def _patch_qwen3_5_text_model(q35: Any) -> None:
         cache=None,
         input_embeddings=None,
         n_confirmed: int = 0,
+        capture_layer_ids=None,
+        capture_sink=None,
     ):
+        import mlx.core as mx
+
         if input_embeddings is not None:
             hidden_states = input_embeddings
         else:
             hidden_states = self.embed_tokens(inputs)
 
+        # Pipeline-aware (oMLX #3518). Under ``pipeline(group)`` each rank owns
+        # ``pipeline_layers`` (``self.layers`` holds ``None`` for the other
+        # ranks' layers) and hands the hidden state to its neighbour. With one
+        # rank (``pipeline_rank=0``, ``pipeline_size=1``) this is exactly the
+        # single-host forward.
+        pipeline_rank = getattr(self, "pipeline_rank", 0)
+        pipeline_size = getattr(self, "pipeline_size", 1)
+        layers = self.pipeline_layers
+
         if cache is None:
-            cache = [None] * len(self.layers)
+            cache = [None] * len(layers)
 
-        fa_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
-        ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
+        fa_mask = None
+        ssm_mask = None
+        if self.fa_idx is not None:
+            fa_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
+        if self.ssm_idx is not None:
+            ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
-        for layer, c in zip(self.layers, cache):
+        if pipeline_rank < pipeline_size - 1:
+            hidden_states = mx.distributed.recv_like(hidden_states, pipeline_rank + 1)
+
+        wanted = set(capture_layer_ids or ())
+        if wanted and pipeline_size > 1:
+            raise ValueError("layer captures need the whole model on one rank")
+        captured = {}
+        for index, (layer, c) in enumerate(zip(layers, cache)):
             mask = ssm_mask if layer.is_linear else fa_mask
             hidden_states = layer(
                 hidden_states, mask=mask, cache=c, n_confirmed=n_confirmed
             )
+            if index in wanted:
+                captured[index] = hidden_states
+        if capture_sink is not None:
+            capture_sink.extend(captured[i] for i in capture_layer_ids or ())
+
+        if pipeline_rank != 0:
+            hidden_states = mx.distributed.send(
+                hidden_states, (pipeline_rank - 1) % pipeline_size
+            )
+            if cache and cache[-1] is not None:
+                # Keep the send in the lazy graph (same device as mlx-lm).
+                last = cache[-1]
+                if hasattr(last, "keys"):
+                    last.keys = mx.depends(last.keys, hidden_states)
+                else:
+                    last[0] = mx.depends(last[0], hidden_states)
+
+        if pipeline_size > 1:
+            # Every rank needs the final hidden state (norm, lm_head and the
+            # MTP head run redundantly on all ranks). Rank 0 holds the LAST
+            # layers, so its slice is the true output.
+            hidden_states = mx.distributed.all_gather(hidden_states)[
+                : hidden_states.shape[0]
+            ]
 
         # PR 990: return pre-norm hidden so the MTP head can fuse it. The
         # wrapping ``TextModel.__call__`` applies ``self.model.norm`` on top
@@ -499,12 +546,30 @@ def _patch_text_model(q35: Any) -> None:
         input_embeddings=None,
         return_hidden: bool = False,
         n_confirmed: int = 0,
+        capture_layer_ids=None,
     ):
+        drafter = getattr(self, "_omlx_drafter", None)
+        scope = getattr(drafter, "scope_uids", None)
+        # An ordinary decode step while a block drafter is attached keeps the
+        # committed token in the drafter context.
+        observe = bool(
+            capture_layer_ids is None
+            and not return_hidden
+            and scope
+            and inputs is not None
+            and inputs.ndim == 2
+            and tuple(inputs.shape) == (len(scope), 1)
+        )
+        if observe:
+            capture_layer_ids = list(drafter.target_layer_ids)
+        captured = [] if capture_layer_ids else None
         hidden = self.model(
             inputs,
             cache,
             input_embeddings=input_embeddings,
             n_confirmed=n_confirmed,
+            capture_layer_ids=capture_layer_ids,
+            capture_sink=captured,
         )
         normed = self.model.norm(hidden)
         if not return_hidden and not n_confirmed and input_embeddings is None:
@@ -520,9 +585,34 @@ def _patch_text_model(q35: Any) -> None:
             out = self.model.embed_tokens.as_linear(normed)
         else:
             out = self.lm_head(normed)
+            # Tensor parallelism splits the lm_head over the vocabulary.
+            if self.sharding_group is not None:
+                out = gather_last_axis(out, self.sharding_group)
+        if observe:
+            drafter.observe(scope, captured)
+            return out
+        if captured is not None:
+            # Layer captures need an output object; a verify also carries
+            # the head's pre-norm hidden last. Rollback stays on
+            # mtp_partial_rollback (no gdn_states).
+            return SimpleNamespace(
+                logits=out,
+                hidden_states=captured + ([hidden] if return_hidden else []),
+                gdn_states=None,
+            )
         if return_hidden:
             return out, hidden
         return out
+
+    def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
+        """Single-row rollback through ``mtp_partial_rollback``.
+
+        mlx-vlm's DFlash drafter bind requires this hook on the target.
+        """
+        accepted = int(accepted)
+        if not self.mtp_partial_rollback(caches, accepted, int(block_size) - 1):
+            raise RuntimeError("qwen3_5 cache rejected the speculative rollback")
+        return accepted
 
     def mtp_forward(
         self,
@@ -701,6 +791,7 @@ def _patch_text_model(q35: Any) -> None:
     cls.mtp_forward = mtp_forward
     cls.make_mtp_cache = make_mtp_cache
     cls.mtp_partial_rollback = mtp_partial_rollback
+    cls.rollback_speculative_cache = rollback_speculative_cache
     cls.sanitize = sanitize
     cls.quant_predicate = property(quant_predicate)
 
@@ -723,6 +814,7 @@ def _patch_outer_model(q35: Any) -> None:
         input_embeddings=None,
         return_hidden: bool = False,
         n_confirmed: int = 0,
+        capture_layer_ids=None,
     ):
         return self.language_model(
             inputs,
@@ -730,6 +822,7 @@ def _patch_outer_model(q35: Any) -> None:
             input_embeddings=input_embeddings,
             return_hidden=return_hidden,
             n_confirmed=n_confirmed,
+            capture_layer_ids=capture_layer_ids,
         )
 
     def mtp_forward(
@@ -765,7 +858,7 @@ def _patch_outer_model(q35: Any) -> None:
     cls._omlx_mtp_patched = True
 
     if not getattr(cls, "_omlx_mtp_norm_repair_patched", False):
-        original_load_weights = cls.load_weights
+        own_load_weights = cls.__dict__.get("load_weights")
 
         def load_weights(self, weights, strict=True):
             from .norm_repair import repair_legacy_head_norms
@@ -774,7 +867,9 @@ def _patch_outer_model(q35: Any) -> None:
                 weights, _ = repair_legacy_head_norms(weights)
             except Exception:
                 logger.warning("MTP head-norm repair failed", exc_info=True)
-            return original_load_weights(self, weights, strict=strict)
+            if own_load_weights is not None:
+                return own_load_weights(self, weights, strict=strict)
+            return super(cls, self).load_weights(weights, strict=strict)
 
         cls.load_weights = load_weights
         cls._omlx_mtp_norm_repair_patched = True
@@ -909,7 +1004,11 @@ def _patch_qwen3_5_moe() -> None:
                     if mtp_is_fused:
                         _unfuse_experts(new_weights, prefix)
                     else:
-                        _stack_per_expert(new_weights, prefix, num_experts)
+                        mtp_exp = int(
+                            getattr(self.language_model.args, "mtp_num_experts", None)
+                            or num_experts
+                        )
+                        _stack_per_expert(new_weights, prefix, mtp_exp)
 
         return self.language_model.sanitize(new_weights)
 

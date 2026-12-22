@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from omlx.custom_kernels.glm_moe_dsa import fast
+from omlx.custom_kernels.attention import fast
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
@@ -17,17 +17,16 @@ from mlx_vlm.models.qwen4_exp import qsa_fast, qsa_nax  # noqa: E402
 
 def _native_available() -> bool:
     return fast.is_native_available() and fast.has_symbol(
-        "qwen4_qsa_sparse_gqa_attention"
+        "sparse_gqa_attention"
     )
 
 
-def test_qwen4_sparse_gqa_symbol_is_part_of_extension_abi():
-    assert "qwen4_qsa_sparse_gqa_attention" in fast.NATIVE_SYMBOLS
-
-
-def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypatch):
-    monkeypatch.setenv("OMLX_QWEN4_QSA_NATIVE_MAIN_MIN_ROWS", "0")
-    queries = mx.zeros((1, 24, 3, 256), dtype=mx.bfloat16)
+@pytest.mark.parametrize("query_heads", [24, 16])
+def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
+    monkeypatch, query_heads
+):
+    monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
+    queries = mx.zeros((1, query_heads, 3, 256), dtype=mx.bfloat16)
     keys = mx.zeros((1, 2, 20, 256), dtype=mx.bfloat16)
     values = mx.zeros_like(keys)
     blocks = mx.broadcast_to(
@@ -58,7 +57,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypat
         )
         return mx.zeros(q.shape, dtype=q.dtype)
 
-    monkeypatch.setattr(fast, "qwen4_qsa_sparse_gqa_attention", native)
+    monkeypatch.setattr(fast, "sparse_gqa_attention", native)
     monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", False)
     monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_PROVEN", False)
 
@@ -71,7 +70,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypat
     )
     assert output is not None
     mx.eval(output)
-    assert output.shape == (1, 3, 24, 256)
+    assert output.shape == (1, 3, query_heads, 256)
     assert calls == [
         (
             (1, 1, 3, 512),
@@ -153,16 +152,18 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
     ("key_tile", "dimension_tile"),
     [(64, 64), (128, 32), (256, 32)],
 )
+@pytest.mark.parametrize("query_heads", [24, 16])
 def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
     key_tile,
     dimension_tile,
+    query_heads,
 ):
     mx.random.seed(121)
     query_tokens = 17
     key_tokens = 2111
     selected_blocks = 512
     q_offset = key_tokens - query_tokens
-    queries = mx.random.normal((1, 24, query_tokens, 256)).astype(mx.bfloat16)
+    queries = mx.random.normal((1, query_heads, query_tokens, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
     values = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
     starts = mx.arange(query_tokens, dtype=mx.int32) + q_offset
@@ -178,7 +179,7 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
         axis=0,
     )[None]
 
-    native = fast.qwen4_qsa_sparse_gqa_attention(
+    native = fast.sparse_gqa_attention(
         queries,
         keys,
         values,
@@ -202,7 +203,7 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
     gathered_k = qsa_fast._gather_kv_rows(keys, safe)
     gathered_v = qsa_fast._gather_kv_rows(values, safe)
     grouped_q = queries.transpose(0, 2, 1, 3).reshape(
-        1, query_tokens, 2, 12, 256
+        1, query_tokens, 2, query_heads // 2, 256
     )
     scores = (
         grouped_q.astype(mx.float32)
@@ -214,7 +215,7 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
         mx.finfo(scores.dtype).min,
     )
     probs = mx.softmax(scores, axis=-1).astype(queries.dtype)
-    reference = (probs @ gathered_v).reshape(1, query_tokens, 24, 256)
+    reference = (probs @ gathered_v).reshape(1, query_tokens, query_heads, 256)
     native_rows = native.transpose(0, 2, 1, 3)
     mx.eval(native_rows, reference)
     max_error = mx.max(mx.abs(native_rows.astype(mx.float32) - reference.astype(mx.float32)))
@@ -236,7 +237,7 @@ def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk():
         (1, query_tokens, 512),
     )
 
-    native = fast.qwen4_qsa_sparse_gqa_attention(
+    native = fast.sparse_gqa_attention(
         queries,
         keys,
         values,
@@ -322,8 +323,9 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
     q = np.array(q.astype(mx.float32), dtype=np.float64)[0]
     k = np.array(k.astype(mx.float32), dtype=np.float64)[0]
     v = np.array(v.astype(mx.float32), dtype=np.float64)[0]
-    lq = q.shape[1]
-    out = np.zeros((lq, 24, 256))
+    heads, lq = q.shape[:2]
+    gqa = heads // k.shape[0]
+    out = np.zeros((lq, heads, 256))
     for t in range(lq):
         p = q_offset + t
         complete = (p + 1) // 4
@@ -331,10 +333,10 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
         toks = np.concatenate(
             [(valid[:, None] * 4 + np.arange(4)).reshape(-1), np.arange(complete * 4, p + 1)]
         )
-        for h in range(24):
-            s = k[h // 12, toks] @ q[h, t] / 16.0
+        for h in range(heads):
+            s = k[h // gqa, toks] @ q[h, t] / 16.0
             e = np.exp(s - s.max())
-            out[t, h] = (e / e.sum()) @ v[h // 12, toks]
+            out[t, h] = (e / e.sum()) @ v[h // gqa, toks]
     return out
 
 
@@ -347,15 +349,16 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
     # (33, 0) has selections shorter than 512 blocks; (6, 70000) is long context.
     [(37, 2100, 5), (33, 0, 0), (19, 8171, 3), (6, 70000, 1)],
 )
+@pytest.mark.parametrize("query_heads", [24, 16])
 def test_nax_attention_matches_native_and_fp64_reference(
-    monkeypatch, pv_mode, lq, q_offset, prefix
+    monkeypatch, pv_mode, lq, q_offset, prefix, query_heads
 ):
     monkeypatch.setattr(qsa_nax, "PV_MODE", pv_mode)
     rng = np.random.default_rng(7 + lq)
     mx.random.seed(lq)
     kl = q_offset + lq
     # Strided views like production: a query slice and K/V with spare capacity.
-    q_all = mx.random.normal((1, 24, prefix + lq, 256)).astype(mx.bfloat16)
+    q_all = mx.random.normal((1, query_heads, prefix + lq, 256)).astype(mx.bfloat16)
     q = q_all[:, :, prefix:]
     kbuf = mx.random.normal((1, 2, kl + 29, 256)).astype(mx.bfloat16)
     vbuf = mx.random.normal((1, 2, kl + 29, 256)).astype(mx.bfloat16)
@@ -364,7 +367,7 @@ def test_nax_attention_matches_native_and_fp64_reference(
     sel_mx = mx.array(sel)[None]
 
     got = qsa_nax.sparse_gqa_attention(q, k, v, sel_mx, q_offset=q_offset)
-    native = fast.qwen4_qsa_sparse_gqa_attention(
+    native = fast.sparse_gqa_attention(
         q,
         k,
         v,
@@ -405,7 +408,7 @@ def test_rows_past_kl_are_never_consumed(kl_mod):
     k, v = kbuf[:, :, :kl], vbuf[:, :, :kl]
     sel = mx.array(_selections(rng, lq, q_offset))[None]
     got = qsa_nax.sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
-    native = fast.qwen4_qsa_sparse_gqa_attention(
+    native = fast.sparse_gqa_attention(
         q, k, v, mx.contiguous(sel.astype(mx.uint32)[:, None]), 256**-0.5, q_offset,
         key_tile=64, dimension_tile=64,
     ).transpose(0, 2, 1, 3)
@@ -450,34 +453,26 @@ def test_nax_route_fails_closed(monkeypatch):
     sel = mx.zeros((1, 32, 512), dtype=mx.int32)
     monkeypatch.setattr(qsa_fast, "_NAX_QSA_MAIN_DISABLED", False)
     monkeypatch.setattr(qsa_nax, "nax_available", lambda: True)
-    monkeypatch.setenv("OMLX_QWEN4_QSA_NATIVE_MAIN_MIN_ROWS", "0")
-    qsa_fast._native_main_min_rows.cache_clear()
-    try:
-        # Other geometry or dtype: not handled.
-        assert qsa_fast._nax_sparse_gqa_attention(
-            q.astype(mx.float16), k.astype(mx.float16), k.astype(mx.float16), sel, q_offset=4000
-        ) is None
-        assert qsa_fast._nax_sparse_gqa_attention(
-            q[:, :4], k, k, sel, q_offset=4000
-        ) is None
-        # Disabled by environment.
-        monkeypatch.setenv("OMLX_QWEN4_QSA_NAX", "0")
-        assert qsa_fast._nax_sparse_gqa_attention(q, k, k, sel, q_offset=4000) is None
-        monkeypatch.delenv("OMLX_QWEN4_QSA_NAX")
+    monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
+    # Other geometry or dtype: not handled.
+    assert (
+        qsa_fast._nax_sparse_gqa_attention(
+            q.astype(mx.float16),
+            k.astype(mx.float16),
+            k.astype(mx.float16),
+            sel,
+            q_offset=4000,
+        )
+        is None
+    )
+    assert (
+        qsa_fast._nax_sparse_gqa_attention(q[:, :4], k, k, sel, q_offset=4000) is None
+    )
 
-        # A failing kernel disables the route instead of raising.
-        def boom(*args, **kwargs):
-            raise RuntimeError("no pipeline")
+    # A failing kernel disables the route instead of raising.
+    def boom(*args, **kwargs):
+        raise RuntimeError("no pipeline")
 
-        monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", boom)
-        assert qsa_fast._nax_sparse_gqa_attention(q, k, k, sel, q_offset=4000) is None
-        assert qsa_fast._NAX_QSA_MAIN_DISABLED is True
-    finally:
-        qsa_fast._native_main_min_rows.cache_clear()
-
-
-@pytest.fixture(autouse=True)
-def _reset_native_main_gate():
-    qsa_fast._native_main_min_rows.cache_clear()
-    yield
-    qsa_fast._native_main_min_rows.cache_clear()
+    monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", boom)
+    assert qsa_fast._nax_sparse_gqa_attention(q, k, k, sel, q_offset=4000) is None
+    assert qsa_fast._NAX_QSA_MAIN_DISABLED is True

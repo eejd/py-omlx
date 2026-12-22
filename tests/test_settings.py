@@ -3,6 +3,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 from argparse import Namespace
 from pathlib import Path
@@ -10,7 +12,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from omlx.config import OMLXConfig
 from omlx.settings import (
     BURST_DECODE_MODES,
     DEFAULT_BURST_DECODE_MODE,
@@ -28,6 +29,7 @@ from omlx.settings import (
     SamplingSettings,
     SchedulerSettings,
     ServerSettings,
+    TLSSettings,
     UsageSettings,
     burst_decode_env,
     get_settings,
@@ -53,7 +55,6 @@ class TestServerSettings:
         assert settings.auto_start_on_launch is True
         assert settings.burst_decode_mode == "balanced"
         assert settings.preserve_mid_system_cache is True
-        assert settings.qwen4_gdn_decode_wide_proj is False
         assert settings.distributed_inference_enabled is False
         assert settings.max_audio_upload_size == "100MB"
         assert settings.max_audio_upload_bytes() == 100 * 1024 * 1024
@@ -88,20 +89,14 @@ class TestServerSettings:
             "auto_start_on_launch": True,
             "burst_decode_mode": "balanced",
             "preserve_mid_system_cache": True,
-            "qwen4_gdn_decode_wide_proj": False,
             "distributed_inference_enabled": False,
             "max_audio_upload_size": "100MB",
             "max_image_upload_size": "50MB",
+            "max_request_body_size": "512MB",
             "max_image_side_length": 2048,
             "gpu_keep_warm_interval": 0.5,
+            "gpu_keep_warm_idle_window": 300.0,
         }
-
-    def test_qwen4_decode_setting_round_trip(self):
-        settings = GlobalSettings()
-        assert ServerSettings.from_dict({}).qwen4_gdn_decode_wide_proj is False
-        settings.server = ServerSettings.from_dict({"qwen4_gdn_decode_wide_proj": True})
-        assert settings.server.to_dict()["qwen4_gdn_decode_wide_proj"] is True
-        assert settings.to_scheduler_config().qwen4_gdn_decode_wide_proj is True
 
     def test_from_dict_distributed_inference_is_opt_in(self):
         assert ServerSettings.from_dict({}).distributed_inference_enabled is False
@@ -265,6 +260,115 @@ class TestBurstDecodeEnv:
         }
 
 
+def _write_tls_pair(directory: Path, name: str) -> tuple[Path, Path]:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("openssl is required for TLS tests")
+    key = directory / f"{name}.key.pem"
+    cert = directory / f"{name}.cert.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+class TestTLSSettings:
+    def test_one_sided_paths_are_rejected(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(enabled=True, cert_file="/tmp/chain.pem")
+        errors = settings.validate()
+        assert any(
+            "TLS requires both a certificate chain and a private key" in error
+            for error in errors
+        )
+
+    def test_mismatched_pair_is_rejected(self, tmp_path):
+        cert, _ = _write_tls_pair(tmp_path, "server")
+        _, other_key = _write_tls_pair(tmp_path, "other")
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(
+            enabled=True, cert_file=str(cert), key_file=str(other_key)
+        )
+        errors = settings.validate()
+        assert any("KEY_VALUES_MISMATCH" in error for error in errors)
+
+    def test_missing_files_are_ignored_while_disabled(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(
+            enabled=False,
+            cert_file=str(tmp_path / "missing-chain.pem"),
+            key_file=str(tmp_path / "missing-key.pem"),
+        )
+        assert not any("TLS" in error for error in settings.validate())
+
+    def test_tls_port_must_differ_from_local_http_port(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(enabled=True, port=settings.server.port)
+
+        assert any(
+            "TLS port must differ from the local HTTP port" in error
+            for error in settings.validate()
+        )
+
+    def test_tls_rejects_distributed_inference(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.distributed_inference_enabled = True
+        settings.tls = TLSSettings(enabled=True)
+
+        assert (
+            "TLS cannot be enabled together with distributed inference"
+            in settings.validate()
+        )
+
+    def test_admin_update_persists_tls_section(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        cert, key = _write_tls_pair(tmp_path, "server")
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest(
+            tls_enabled=True,
+            tls_port=9443,
+            tls_cert_file=str(cert),
+            tls_key_file=str(key),
+        )
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert GlobalSettings.load(base_path=tmp_path).tls == TLSSettings(
+            enabled=True, port=9443, cert_file=str(cert), key_file=str(key)
+        )
+
+    def test_cli_paths_enable_tls(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings._apply_cli_overrides(
+            Namespace(tls_cert="/certs/chain.pem", tls_key="/certs/key.pem")
+        )
+
+        assert settings.tls == TLSSettings(
+            enabled=True, cert_file="/certs/chain.pem", key_file="/certs/key.pem"
+        )
+
+
 class TestModelSettings:
     """Tests for ModelSettings dataclass."""
 
@@ -320,6 +424,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "model_fallback": False,
             "hide_helper_models": False,
+            "single_model_mode": False,
         }
 
     def test_from_dict(self):
@@ -359,6 +464,22 @@ class TestModelSettings:
         settings = ModelSettings.from_dict(data)
         assert settings.model_fallback is False
 
+    def test_admin_update_applies_single_model_mode(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        request = admin_routes.GlobalSettingsRequest(single_model_mode=True)
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert pool.single_model_mode is True
+        assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
+
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""
         data = {"model_dir": "/legacy/models"}
@@ -393,16 +514,23 @@ class TestSchedulerSettings:
             "embedding_batch_size": 32,
             "chunked_prefill": False,
             "prefill_priority": "context",
+            "concurrent_priority": "balanced",
             "decode_fairness": True,
         }
 
-    def test_decode_fairness_from_dict(self):
-        """Defaults on; explicit false round-trips."""
-        assert SchedulerSettings.from_dict({}).decode_fairness is True
-        assert (
-            SchedulerSettings.from_dict({"decode_fairness": False}).decode_fairness
-            is False
-        )
+    def test_concurrent_priority_from_dict(self):
+        """Valid values pass through; older files map the on/off switch."""
+
+        def priority(data):
+            return SchedulerSettings.from_dict(data).concurrent_priority
+
+        assert priority({}) == "balanced"
+        assert priority({"decode_fairness": False}) == "prefill"
+        assert priority({"decode_fairness": True}) == "balanced"
+        assert priority({"concurrent_priority": "decode"}) == "decode"
+        assert priority({"concurrent_priority": "fast"}) == "balanced"
+        legacy_off = SchedulerSettings.from_dict({"decode_fairness": False})
+        assert legacy_off.decode_fairness is False
 
     def test_prefill_priority_from_dict(self):
         """Valid values pass through; anything else falls back to context."""
@@ -915,31 +1043,39 @@ class TestHuggingFaceSettings:
         settings = HuggingFaceSettings(
             endpoint="https://hf-mirror.com",
             hf_cache_enabled=False,
+            token="hf_abc",
         )
         result = settings.to_dict()
         assert result == {
             "endpoint": "https://hf-mirror.com",
             "hf_cache_enabled": False,
+            "token": "hf_abc",
         }
 
     def test_to_dict_empty(self):
         """Test conversion to dictionary with empty endpoint."""
         settings = HuggingFaceSettings()
         result = settings.to_dict()
-        assert result == {"endpoint": "", "hf_cache_enabled": True}
+        assert result == {"endpoint": "", "hf_cache_enabled": True, "token": ""}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"endpoint": "https://hf-mirror.com", "hf_cache_enabled": False}
+        data = {
+            "endpoint": "https://hf-mirror.com",
+            "hf_cache_enabled": False,
+            "token": "hf_abc",
+        }
         settings = HuggingFaceSettings.from_dict(data)
         assert settings.endpoint == "https://hf-mirror.com"
         assert settings.hf_cache_enabled is False
+        assert settings.token == "hf_abc"
 
     def test_from_dict_defaults(self):
         """Test creation from empty dictionary uses defaults."""
         settings = HuggingFaceSettings.from_dict({})
         assert settings.endpoint == ""
         assert settings.hf_cache_enabled is True
+        assert settings.token == ""
 
 
 class TestNetworkSettings:
@@ -1035,14 +1171,15 @@ class TestLoggingSettings:
         """Test conversion to dictionary."""
         settings = LoggingSettings(log_dir="/logs", retention_days=30)
         result = settings.to_dict()
-        assert result == {"log_dir": "/logs", "retention_days": 30}
+        assert result == {"log_dir": "/logs", "retention_days": 30, "save_to_disk": True}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"log_dir": "/my/logs", "retention_days": 14}
+        data = {"log_dir": "/my/logs", "retention_days": 14, "save_to_disk": False}
         settings = LoggingSettings.from_dict(data)
         assert settings.log_dir == "/my/logs"
         assert settings.retention_days == 14
+        assert settings.save_to_disk is False
 
     def test_from_dict_with_defaults(self):
         """Test creation from partial dictionary uses defaults."""
@@ -1526,26 +1663,50 @@ class TestGlobalSettings:
             assert custom_cache.exists()
             assert custom_logs.exists()
 
-    def test_ensure_directories_unavailable_model_dir(self):
-        """Test that unavailable model dirs are skipped instead of crashing."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = Path(tmpdir) / "omlx"
-            valid_models = Path(tmpdir) / "valid_models"
-            unavailable = Path("/Volumes/NonExistentDrive/Models")
+    def test_ensure_directories_unavailable_ssd_cache_dir(self, tmp_path):
+        """An unavailable cache dir turns the SSD cache off without a fallback dir."""
+        not_a_dir = tmp_path / "not-a-dir"
+        not_a_dir.write_text("")
+        configured = not_a_dir / "cache"
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+        settings.cache.ssd_cache_dir = str(configured)
+        settings.cache.ssd_cache_max_size = "180GB"
 
-            settings = GlobalSettings(base_path=base)
-            settings.model.model_dirs = [str(valid_models), str(unavailable)]
-            settings.ensure_directories()
+        settings.ensure_directories()
+        settings.ensure_directories()  # e.g. save() keeps the SSD cache off
 
-            assert base.exists()
-            assert valid_models.exists()
-            # Unavailable path should be removed from model_dirs
-            resolved_dirs = settings.model.get_model_dirs(base)
-            assert len(resolved_dirs) == 1
-            assert resolved_dirs[0] == valid_models.resolve()
+        assert not (tmp_path / "omlx" / "cache").exists()
+        assert settings.cache.to_dict()["ssd_cache_dir"] == str(configured)
+        assert settings.cache.is_ssd_cache_dir_unavailable()
+        assert settings.to_scheduler_config().paged_ssd_cache_dir is None
 
-    def test_ensure_directories_unreadable_model_dir(self, tmp_path, monkeypatch):
-        """Test that existing but unreadable model dirs are skipped."""
+        # A newly configured dir is used as is.
+        settings.cache.ssd_cache_dir = str(tmp_path / "other")
+        config = settings.to_scheduler_config()
+        assert config.paged_ssd_cache_dir == str((tmp_path / "other").resolve())
+        assert config.paged_ssd_cache_max_size == 180 * 1024**3
+        assert config.paged_ssd_cache_auto_size is False
+
+    def test_ensure_directories_keeps_unavailable_model_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """Unavailable model dirs stay configured and are stored resolved."""
+        base = tmp_path / "omlx"
+        unavailable = Path("/Volumes/NonExistentDrive/Models")
+        monkeypatch.chdir(tmp_path)
+
+        settings = GlobalSettings(base_path=base)
+        settings.model.model_dirs = ["valid_models", str(unavailable)]
+        settings.ensure_directories()
+
+        assert (tmp_path / "valid_models").exists()
+        expected = [str((tmp_path / "valid_models").resolve()), str(unavailable)]
+        assert settings.model.model_dirs == expected
+        # The admin API reports resolved dirs; a mismatch reloads all models.
+        assert [str(d) for d in settings.model.get_model_dirs(base)] == expected
+
+    def test_ensure_directories_keeps_unreadable_model_dir(self, tmp_path, monkeypatch):
+        """Existing but unreadable model dirs stay configured."""
         base = tmp_path / "omlx"
         valid_models = tmp_path / "valid_models"
         unreadable = tmp_path / "unreadable_models"
@@ -1564,8 +1725,10 @@ class TestGlobalSettings:
         settings.model.model_dirs = [str(valid_models), str(unreadable)]
         settings.ensure_directories()
 
-        resolved_dirs = settings.model.get_model_dirs(base)
-        assert resolved_dirs == [valid_models.resolve()]
+        assert settings.model.model_dirs == [
+            str(valid_models.resolve()),
+            str(unreadable.resolve()),
+        ]
 
     def test_validate_valid_settings(self):
         """Test validation with valid settings."""
@@ -1792,39 +1955,6 @@ class TestGlobalSettings:
         gdn_errors = [e for e in errors if "gdn_sidecar_state_dtype" in e]
         assert len(gdn_errors) == 1
         assert "must be one of" in gdn_errors[0]
-
-    def test_legacy_config_gdn_env_and_validation(self):
-        """The legacy config layer exposes the same GDN cache plumbing."""
-        with patch.dict(
-            os.environ,
-            {
-                "OMLX_GDN_SSD_SPLIT_ENABLED": "1",
-                "OMLX_GDN_SSD_PENDING_MAX_SIZE": "768MB",
-                "OMLX_GDN_SIDECAR_STATE_DTYPE": "bf16",
-            },
-            clear=False,
-        ):
-            config = OMLXConfig.from_env()
-        assert config.paged_ssd_cache.gdn_ssd_split_enabled is True
-        assert config.paged_ssd_cache.gdn_ssd_pending_max_size == "768MB"
-        assert config.paged_ssd_cache.gdn_sidecar_state_dtype == "bf16"
-
-        config.paged_ssd_cache.hot_cache_only = True
-        errors = config.validate()
-        assert any("gdn_ssd_split_enabled" in e for e in errors)
-
-    def test_legacy_config_gdn_storage_mode_env(self):
-        with patch.dict(
-            os.environ,
-            {
-                "OMLX_GDN_SNAPSHOT_STORAGE": "embedded",
-                "OMLX_GDN_SSD_SPLIT_ENABLED": "1",
-            },
-            clear=False,
-        ):
-            config = OMLXConfig.from_env()
-        assert config.paged_ssd_cache.gdn_ssd_split_enabled is False
-        assert config.paged_ssd_cache.gdn_snapshot_storage == "embedded"
 
     def test_validate_invalid_initial_cache_blocks(self):
         """Test validation catches invalid initial_cache_blocks."""
@@ -2202,6 +2332,34 @@ class TestGlobalSettings:
             assert persisted.auth.api_key == "stored-key"
             assert persisted.cache.enabled is True
 
+    def test_save_cli_overrides_reports_changed_settings(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = Path(tmpdir)
+            stored = GlobalSettings(base_path=base_path)
+            stored.save()
+
+            args = Namespace(no_cache=True, port=stored.server.port)
+            runtime = GlobalSettings.load(base_path=base_path, cli_args=args)
+
+            assert runtime.save_cli_overrides(args) == [
+                "cache.enabled: True -> False",
+                "cache.gdn_ssd_split_enabled: True -> False",
+            ]
+            assert runtime.save_cli_overrides(args) == []
+
+    def test_save_cli_overrides_hides_credential_values(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = Namespace(
+                http_proxy="http://user:secret@proxy.example:8080",
+                hf_endpoint="https://user:secret@mirror.example",
+            )
+            runtime = GlobalSettings.load(base_path=tmpdir, cli_args=args)
+
+            assert runtime.save_cli_overrides(args) == [
+                "huggingface.endpoint: (value hidden)",
+                "network.http_proxy: (value hidden)",
+            ]
+
     def test_cli_override_initial_cache_blocks(self):
         """Test CLI override for initial_cache_blocks."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2297,8 +2455,11 @@ class TestGlobalSettings:
         settings = GlobalSettings()
         settings.scheduler.max_concurrent_requests = 128
         settings.scheduler.embedding_batch_size = 12
+        settings.scheduler.concurrent_priority = "decode"
 
         scheduler_config = settings.to_scheduler_config()
+        assert scheduler_config.decode_fairness is True
+        assert scheduler_config.adaptive_decode_share is False
         assert scheduler_config.max_num_seqs == 128
         assert scheduler_config.completion_batch_size == 128
         assert scheduler_config.embedding_batch_size == 12
@@ -2939,8 +3100,8 @@ class TestClaudeCodeValidation:
 class TestClaudeCodeRouteIntegration:
     """Integration tests for the settings chain: dataclass <-> dict <-> routes."""
 
-    def test_claude_code_to_dict_has_four_keys(self):
-        """to_dict must include all four keys so GlobalSettings.save() persists them."""
+    def test_claude_code_to_dict_has_five_keys(self):
+        """to_dict must include all five keys so GlobalSettings.save() persists them."""
         s = ClaudeCodeSettings(
             mode="local",
             opus_model="mlx-community/Qwen3-30B-A3B-4bit",
@@ -2953,6 +3114,7 @@ class TestClaudeCodeRouteIntegration:
             "opus_model",
             "sonnet_model",
             "haiku_model",
+            "desktop_enabled",
         }
         assert set(d.keys()) == expected_keys
 
@@ -2963,12 +3125,14 @@ class TestClaudeCodeRouteIntegration:
             opus_model="mlx-community/Qwen3-30B-A3B-4bit",
             sonnet_model="mlx-community/Qwen3-14B-4bit",
             haiku_model="mlx-community/Qwen3-4B-4bit",
+            desktop_enabled=True,
         )
         reloaded = ClaudeCodeSettings.from_dict(original.to_dict())
         assert reloaded.mode == "local"
         assert reloaded.opus_model == "mlx-community/Qwen3-30B-A3B-4bit"
         assert reloaded.sonnet_model == "mlx-community/Qwen3-14B-4bit"
         assert reloaded.haiku_model == "mlx-community/Qwen3-4B-4bit"
+        assert reloaded.desktop_enabled is True
 
     def test_claude_code_round_trip_null_models(self):
         """Null model fields survive the round-trip."""
@@ -3011,19 +3175,82 @@ class TestClaudeCodeRouteIntegration:
         assert "claude_code_opus_model" in r.model_fields_set
         assert r.claude_code_opus_model == "mlx-community/Qwen3-30B-A3B-4bit"
 
+    @pytest.mark.parametrize(
+        ("before", "after", "action"),
+        [(False, True, "configure"), (True, False, "restore"), (False, False, None)],
+    )
+    def test_desktop_toggle_writes_claude_config_on_transition(
+        self, tmp_path, monkeypatch, before, after, action
+    ):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+        from omlx.integrations import claude_desktop
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.claude_code.desktop_enabled = before
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        calls = []
+        monkeypatch.setattr(
+            claude_desktop,
+            "configure_omlx_gateway",
+            lambda port, api_key: calls.append("configure") or True,
+        )
+        monkeypatch.setattr(
+            claude_desktop, "restore", lambda: calls.append("restore") or True
+        )
+
+        request = admin_routes.GlobalSettingsRequest.model_validate(
+            {"claude_code_desktop_enabled": after}
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+        assert gs.claude_code.desktop_enabled is after
+        assert calls == ([action] if action else [])
+        assert result["claude_desktop"].get("action") == action
+
+    def test_desktop_restore_endpoint_clears_toggle(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+        from omlx.integrations import claude_desktop
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.claude_code.desktop_enabled = True
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(claude_desktop, "restore", lambda: True)
+        monkeypatch.setattr(claude_desktop, "is_configured", lambda: False)
+
+        result = asyncio.run(
+            admin_routes.claude_desktop_restore(
+                admin_routes.ClaudeDesktopRestoreRequest(), is_admin=True
+            )
+        )
+
+        assert result["configured"] is False
+        assert (
+            GlobalSettings.load(base_path=tmp_path).claude_code.desktop_enabled is False
+        )
+
 
 class TestCORSMiddleware:
     """Test that CORS middleware is correctly applied to the server."""
 
-    def test_cors_preflight(self):
+    def test_cors_preflight(self, monkeypatch):
         """Test that CORS preflight requests get proper response headers."""
         from fastapi.testclient import TestClient
 
-        from omlx.server import app, init_server
+        from omlx.server import _server_state, app, init_server
 
         # Reset middleware stack so add_middleware works even if app was
         # already started by another test in the same process.
         app.middleware_stack = None
+        # init_server points the Responses store into tmpdir; restore it afterwards.
+        monkeypatch.setattr(
+            _server_state, "responses_store", _server_state.responses_store
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             settings = GlobalSettings(base_path=Path(tmpdir))
@@ -3060,7 +3287,11 @@ class TestUISettings:
 
         layout = {"version": 1, "width": "wide", "blocks": []}
         result = UISettings(language="ko", dashboard_layout=layout).to_dict()
-        assert result == {"language": "ko", "dashboard_layout": layout}
+        assert result == {
+            "language": "ko",
+            "dashboard_layout": layout,
+            "custom_theme": None,
+        }
 
     def test_from_dict_legacy_without_layout(self):
         from omlx.settings import UISettings
@@ -3089,6 +3320,46 @@ class TestUISettings:
         assert restored.ui.dashboard_layout == layout
 
 
+class TestCustomThemeRoute:
+    """/api/global-settings validates and persists ui_custom_theme."""
+
+    def _post(self, gs, monkeypatch, body):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest.model_validate(body)
+        return asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+    def test_post_persists_and_null_restores(self, tmp_path, monkeypatch):
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        theme = {"light": {"bg-primary": "#FDF6E3"}, "dark": {}}
+        self._post(gs, monkeypatch, {"ui_custom_theme": theme})
+        saved = {"light": {"bg-primary": "#fdf6e3"}, "dark": {}}
+        assert GlobalSettings.load(base_path=tmp_path).ui.custom_theme == saved
+        assert admin_routes.configured_custom_theme() == saved
+
+        self._post(gs, monkeypatch, {"ui_custom_theme": None})
+        assert gs.ui.custom_theme is None
+
+    @pytest.mark.parametrize(
+        "colors",
+        [{"bg-primary": "red"}, {"text-primary": "#00000000"}, {"Bad Key": "#000000"}],
+    )
+    def test_rejects_malformed_colors(self, colors):
+        from pydantic import ValidationError
+
+        from omlx.admin.routes import CustomThemeRequest
+
+        with pytest.raises(ValidationError):
+            CustomThemeRequest.model_validate({"light": colors})
+
+
 class TestDashboardLayoutRoute:
     """/api/global-settings validates and persists ui_dashboard_layout."""
 
@@ -3101,6 +3372,7 @@ class TestDashboardLayoutRoute:
                 {"id": "serving_stats", "x": 0, "y": 0, "w": 12},
                 {"id": "active_models", "x": 12, "y": 0, "w": 12},
             ],
+            "serving_stats_tiles": ["generated_tokens", "requests"],
         }
         layout.update(overrides)
         return layout
@@ -3183,6 +3455,40 @@ class TestDashboardLayoutRoute:
         )
         assert [b.id for b in layout.blocks] == ["serving_stats"]
         assert layout.blocks[0].w == 24
+
+    def test_serving_stats_tiles_keep_order_and_drop_unknown(self):
+        from omlx.admin.routes import DashboardLayoutRequest
+
+        layout = DashboardLayoutRequest.model_validate(
+            self._layout(
+                serving_stats_tiles=[
+                    "generated_tokens",
+                    "not_a_tile",
+                    "requests",
+                    "generated_tokens",
+                ]
+            )
+        )
+        assert layout.serving_stats_tiles == ["generated_tokens", "requests"]
+        # Layouts saved before the tile picker existed get the original tiles.
+        legacy = self._layout()
+        del legacy["serving_stats_tiles"]
+        assert DashboardLayoutRequest.model_validate(legacy).serving_stats_tiles == [
+            "requests",
+            "prefill_tokens",
+            "cached_tokens",
+            "cache_efficiency",
+        ]
+
+    def test_more_than_four_serving_stats_tiles_is_rejected(self):
+        import pydantic
+
+        from omlx.admin.routes import DASHBOARD_SERVING_TILE_IDS, DashboardLayoutRequest
+
+        with pytest.raises(pydantic.ValidationError):
+            DashboardLayoutRequest.model_validate(
+                self._layout(serving_stats_tiles=list(DASHBOARD_SERVING_TILE_IDS))
+            )
 
     @pytest.mark.parametrize(
         "block",

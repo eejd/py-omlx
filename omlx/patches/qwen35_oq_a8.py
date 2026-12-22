@@ -1,53 +1,38 @@
 # ruff: noqa: N806
-"""Model-local routing for Qwen INT8-activation prefill.
+"""Model-local routing for Qwen and Muse Glimmer INT8-activation prefill.
 
-Eligible Q4/Q5 projections cache a dispatch plan and share activation
+Eligible Q4/Q5/Q6/Q8 projections cache a dispatch plan and share activation
 quantization where possible. Class wrappers are installed once, but only
-modules tagged by an enabled model are routed. Environment overrides also
-support direct callers. Importing this module installs no patches.
+modules tagged by an enabled model are routed. Importing this module installs
+no patches.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
+from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
 logger = logging.getLogger(__name__)
 
-# Only Q4 and Q5 GS64 affine matter for this checkpoint; everything else is
-# fallback.
-_SUPPORTED_BITS = frozenset((4, 5))
+_SUPPORTED_BITS = frozenset((4, 5, 6, 8))
 _GROUP_SIZE = 64
-
-# Variant-rejection messages already logged, so a bad environment variable
-# warns once rather than once per projection.
-_WARNED_VARIANTS: set[str] = set()
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
 
-# Packed weights are reused; only scale/bias metadata and activations are copied.
-# Rowwise and GS64 activation scaling are supported independently for Q4/Q5.
+# Packed weights and Q8 metadata are reused; Q4/Q5 metadata is transposed once.
+# Rowwise and GS64 activation scaling are supported independently per bit width.
 _ACT_MODE_ROW = 0
 _ACT_MODE_G64 = 1
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning("%s=%r is not an integer; using %d", name, raw, default)
-        return default
 
 
 # Prefill shorter than this stays on the existing path, where Stage A costs
@@ -66,32 +51,10 @@ class OqA8Config:
     min_tokens: int = _MIN_TOKENS_DEFAULT
 
 
-# Opting in without a settings object or a tagged model -- benchmarks, tests,
-# and anything driving the dispatcher directly.
-_ENV_CONFIG = OqA8Config()
-
-
-def enabled() -> bool:
-    """True when the process-wide environment opt-in is on and the kernels run.
-
-    This is the ``OMLX_OQ_A8`` hook only. Whether a *model* is routed is a
-    per-module question -- see :func:`_config_for`.
-    """
-    if os.environ.get("OMLX_OQ_A8") != "1":
-        return False
-    return _kernels_available()
-
-
 def _config_for(module: Any) -> OqA8Config | None:
-    """Resolve model-local configuration, with an optional environment override."""
-    if os.environ.get("OMLX_OQ_A8") == "0":
-        return None
+    """The configuration of the model that tagged ``module``, if any."""
     config = getattr(module, _CONFIG_ATTR, None)
-    if config is None:
-        if os.environ.get("OMLX_OQ_A8") != "1":
-            return None
-        config = _ENV_CONFIG
-    return config if _kernels_available() else None
+    return config if config is not None and _kernels_available() else None
 
 
 def _tag_modules(model: Any, config: OqA8Config) -> int:
@@ -101,15 +64,25 @@ def _tag_modules(model: Any, config: OqA8Config) -> int:
     the linear backend gets first refusal on (``linear_attn.out_proj``) are
     reached as themselves, not through a parent.
     """
-    modules = [module for _, module in model.named_modules()]
-    for module in modules:
+    # An 8-bit MTP draft head keeps its existing path: Q8A8 covers the target
+    # model's prefill only.
+    mtp_ids = _mtp_module_ids(model)
+    tagged = 0
+    for _, module in model.named_modules():
+        if id(module) in mtp_ids and any(_is_q8_linear(m) for m in module.modules()):
+            continue
         setattr(module, _CONFIG_ATTR, config)
-    return len(modules)
+        tagged += 1
+    return tagged
+
+
+def _is_q8_linear(module: Any) -> bool:
+    return isinstance(module, nn.QuantizedLinear) and module.bits == 8
 
 
 def _kernels_available() -> bool:
     try:
-        from omlx.custom_kernels.qwen35_prefill import fast
+        from omlx.custom_kernels.quant_matmul import fast
     except ImportError:
         return False
     return fast.oq_a8_available()
@@ -133,11 +106,27 @@ class OqA8Plan:
     def kernel(self) -> str:
         return f"q{self.bits}a8_g{self.group_size}"
 
+    @property
+    def layout(self) -> int:
+        return _layout_for_bits(self.bits)
+
 
 def _act_mode_for_bits(bits: int) -> int:
-    if bits == 5:
-        return _env_int("OMLX_OQ_A8_Q5_ACT_MODE", _ACT_MODE_ROW)
-    return _env_int("OMLX_OQ_A8_Q4_ACT_MODE", _ACT_MODE_ROW)
+    if bits == 8:
+        # GS64 scaling keeps activation outliers from setting the scale of a
+        # whole row.
+        return _ACT_MODE_G64
+    return _ACT_MODE_ROW
+
+
+# Q4/Q5 read Qa in Stage A v8's permuted K order. A Q8 byte is a whole code, so
+# the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
+_LAYOUT_V8 = 0
+_LAYOUT_NATURAL = 1
+
+
+def _layout_for_bits(bits: int) -> int:
+    return _LAYOUT_NATURAL if bits == 8 else _LAYOUT_V8
 
 
 # 800-806 are the same kernel over different simdgroup grids. The field is
@@ -147,35 +136,17 @@ def _act_mode_for_bits(bits: int) -> int:
 _DEFAULT_VARIANT_Q4 = 806
 _DEFAULT_VARIANT_Q5 = 800
 
-# The only family the kernels carry. A variant outside it names no kernel, so
-# it is refused where it enters rather than at the op boundary.
 _VARIANT_MIN = 800
-_VARIANT_MAX = 806
+
+# Q8 picks its tile by row count and ignores the variant; both tiles are this wide.
+_Q8_TILE_N = 64
 
 
 def _variant_for_bits(bits: int) -> int:
     # Q4 and Q5 are autotuned independently: Q5 reads a second plane per
     # weight row and costs more registers, so the best tile need not match.
-    default = _DEFAULT_VARIANT_Q5 if bits == 5 else _DEFAULT_VARIANT_Q4
-    shared = _env_int("OMLX_OQ_A8_VARIANT", default)
-    if bits == 5:
-        return _env_int("OMLX_OQ_A8_Q5_VARIANT", shared)
-    return _env_int("OMLX_OQ_A8_Q4_VARIANT", shared)
-
-
-def check_variant(variant: int) -> int:
-    """Return ``variant`` if a kernel exists for it, else raise.
-
-    Settings files and environment variables are both untrusted here: an
-    out-of-family number is an error at this boundary rather than a
-    missing-kernel failure deep inside the op.
-    """
-    if _VARIANT_MIN <= variant <= _VARIANT_MAX:
-        return variant
-    raise ValueError(
-        f"oQ A8 variant {variant} is not a shipped kernel; use "
-        f"{_VARIANT_MIN}-{_VARIANT_MAX}."
-    )
+    # Q6 reads the same three-word window as Q5.
+    return _DEFAULT_VARIANT_Q5 if bits in (5, 6) else _DEFAULT_VARIANT_Q4
 
 
 def classify_linear(linear: Any) -> OqA8Plan | None:
@@ -231,29 +202,19 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
 
 
 def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
-    try:
-        variant = check_variant(_variant_for_bits(bits))
-    except ValueError as exc:
-        # Once per distinct message: this runs for every eligible projection
-        # in the model, and a bad OMLX_OQ_A8_VARIANT is bad for all of them.
-        message = str(exc)
-        if message not in _WARNED_VARIANTS:
-            _WARNED_VARIANTS.add(message)
-            logger.warning("oq_a8: %s; leaving these projections alone", message)
-        return None
     plan = OqA8Plan(
         bits=bits,
         group_size=_GROUP_SIZE,
         act_mode=_act_mode_for_bits(bits),
-        variant=variant,
+        variant=_variant_for_bits(bits),
         packed=packed,
     )
 
-    from omlx.custom_kernels.qwen35_prefill import fast
+    from omlx.custom_kernels.quant_matmul import fast
 
     # N must tile exactly; the kernel refuses partial column tiles so the
     # weight decoder can stay bounds-check free.
-    tile_bn = _variant_bn(plan.variant)
+    tile_bn = _Q8_TILE_N if bits == 8 else _variant_bn(plan.variant)
     if n % tile_bn != 0:
         logger.debug(
             "oq_a8: N=%d is not a multiple of BN=%d; leaving this projection "
@@ -291,10 +252,9 @@ def _variant_bn(variant: int) -> int:
 
 
 def _prepared_weights(linear: Any):
-    """Cache transposed metadata while reusing the packed weight array.
-
-    A ``PackedLinear`` is read in its own tile layout, so nothing is copied.
-    """
+    """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
+    if not isinstance(linear, PackedLinear) and linear.bits == 8:
+        return (linear.weight, linear.scales, linear.biases)
     cached = getattr(linear, _PREPARED_ATTR, None)
     if cached is not None:
         return cached
@@ -329,20 +289,27 @@ class StageA:
     sa: mx.array
     ra: mx.array
     act_mode: int
+    layout: int = _LAYOUT_V8
 
 
-def stage_a(x: mx.array, act_mode: int = _ACT_MODE_ROW) -> StageA:
+def stage_a(
+    x: mx.array, act_mode: int = _ACT_MODE_ROW, layout: int = _LAYOUT_V8
+) -> StageA:
     """Quantize one activation into the layout the kernel reads.
 
-    Qa carries the schedule's within-group K order, and Ra (and Sa in
-    per-group mode) come back group-major to match the weight metadata. This
-    is the only operand that is reordered, and it is rebuilt on every prefill,
-    which uses temporary activation memory without changing the checkpoint.
+    For Q4/Q5/Q6, Qa carries the schedule's within-group K order, and Ra (and Sa
+    in per-group mode) come back group-major to match the weight metadata. Q8
+    keeps Qa in checkpoint order and only transposes the metadata. Qa is
+    rebuilt on every prefill, which uses temporary activation memory without
+    changing the checkpoint.
     """
-    from omlx.custom_kernels.qwen35_prefill import fast
+    from omlx.custom_kernels.quant_matmul import fast
 
-    qa, sa, ra = fast.qwen35_oq_a8_stage_a_v8(x, act_mode)
-    return StageA(qa=qa, sa=sa, ra=ra, act_mode=act_mode)
+    if layout == _LAYOUT_NATURAL:
+        qa, sa, ra = fast.oq_a8_stage_a_natural(x, act_mode)
+    else:
+        qa, sa, ra = fast.oq_a8_stage_a_v8(x, act_mode)
+    return StageA(qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout)
 
 
 def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
@@ -353,10 +320,15 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
             f"{stage.act_mode} does not match the projection's plan "
             f"({plan.act_mode}); quantize once per activation policy."
         )
-    from omlx.custom_kernels.qwen35_prefill import fast
+    if stage.layout != plan.layout:
+        raise ValueError(
+            f"Stage-A layout {stage.layout} does not match the projection's "
+            f"plan ({plan.layout}); quantize once per kernel layout."
+        )
+    from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
-    return fast.qwen35_oq_a8_qmm_t(
+    return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
         stage.ra,
@@ -376,7 +348,7 @@ def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
     plan = classify_linear(linear) if config is not None else None
     if plan is None or not _shape_eligible(x, config):
         return linear(x)
-    return apply_plan(linear, stage_a(x, plan.act_mode), plan)
+    return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
 
 
 # Below this many rows the Stage-A quantization pass costs more than the
@@ -387,17 +359,12 @@ def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
 # stay on the existing path even where a caller does not flag them.
 
 
-def _min_tokens(config: OqA8Config) -> int:
-    # The environment still wins, for benchmarking.
-    return _env_int("OMLX_OQ_A8_MIN_TOKENS", config.min_tokens)
-
-
 def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
     # Decode is out of scope for version 1; the kernel is built for
     # prefill and the tiles start at 32 rows.
     if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
         return False
-    if x.shape[-2] <= 1 or x.shape[-2] < _min_tokens(config):
+    if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
         return False
     return x.shape[-1] % _GROUP_SIZE == 0
 
@@ -419,17 +386,17 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
     down_plan = classify_linear(down)
     if gate_plan is None or up_plan is None or down_plan is None:
         return None
-    if gate_plan.act_mode != up_plan.act_mode:
+    if (gate_plan.act_mode, gate_plan.layout) != (up_plan.act_mode, up_plan.layout):
         return None
 
-    shared = stage_a(x, gate_plan.act_mode)
+    shared = stage_a(x, gate_plan.act_mode, gate_plan.layout)
     g = apply_plan(gate, shared, gate_plan)
     u = apply_plan(up, shared, up_plan)
     h = activation(g, u)
 
     if not _shape_eligible(h, config):
         return down(h)
-    return apply_plan(down, stage_a(h, down_plan.act_mode), down_plan)
+    return apply_plan(down, stage_a(h, down_plan.act_mode, down_plan.layout), down_plan)
 
 
 def oq_a8_gdn_projections(
@@ -457,13 +424,13 @@ def oq_a8_gdn_projections(
             return None
         plans[name] = plan
 
-    modes = {plan.act_mode for plan in plans.values()}
-    if len(modes) != 1:
-        # A split policy would need one Stage A per mode, which costs more
+    policies = {(plan.act_mode, plan.layout) for plan in plans.values()}
+    if len(policies) != 1:
+        # A split policy would need one Stage A per policy, which costs more
         # than the mixed dispatch saves on the shapes measured here.
         return None
 
-    shared = stage_a(x, modes.pop())
+    shared = stage_a(x, *policies.pop())
     return {
         name: apply_plan(getattr(gdn, name), shared, plan)
         for name, plan in plans.items()
@@ -474,7 +441,7 @@ def oq_a8_gdn_projections(
 # Model-side routing
 # --------------------------------------------------------------------------
 #
-# Routed only for a model whose ``qwen35_oq_a8_enabled`` setting says so. Two
+# Routed only for a model whose ``a8_prefill_enabled`` setting says so. Two
 # entry points carry essentially all of the routable work in this checkpoint:
 # the SwiGLU MLP, and the linear-attention input projections.
 #
@@ -515,8 +482,13 @@ _SWIGLU = None
 def _make_patched_mlp(orig_call):
     def patched(self, x, *args, **kwargs):
         # Skip single-token decoding before probing kernels or importing SwiGLU.
-        config = getattr(self, _CONFIG_ATTR, None) or _ENV_CONFIG
-        if x.ndim < 3 or x.shape[-2] <= 1 or x.shape[-2] < _min_tokens(config):
+        config = getattr(self, _CONFIG_ATTR, None)
+        if (
+            config is None
+            or x.ndim < 3
+            or x.shape[-2] <= 1
+            or x.shape[-2] < config.min_tokens
+        ):
             return orig_call(self, x, *args, **kwargs)
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
@@ -568,12 +540,137 @@ def _prefill_linear_backend(linear: Any, x: mx.array) -> mx.array | None:
     plan = classify_linear(linear) if config is not None else None
     if plan is None or not _shape_eligible(x, config):
         return None
-    return apply_plan(linear, stage_a(x, plan.act_mode), plan)
+    return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
+
+
+def oq_a8_muse_projections(
+    module: Any,
+    x: mx.array,
+    names: tuple[str, ...],
+) -> dict[str, mx.array] | None:
+    """Muse Glimmer projections that share one input activation.
+
+    Attention feeds q/k/v/gate from the same hidden state, so Stage A runs once
+    per activation policy and every projection consumes the same quantized
+    input even when their checkpoint bit widths differ. Returns None when any
+    projection is ineligible, leaving the caller on its existing path.
+    """
+    config = _config_for(module)
+    if config is None or not _shape_eligible(x, config):
+        return None
+
+    plans: dict[str, OqA8Plan] = {}
+    for name in names:
+        plan = classify_linear(getattr(module, name))
+        if plan is None:
+            return None
+        plans[name] = plan
+
+    stages: dict[tuple[int, int], StageA] = {}
+    outputs: dict[str, mx.array] = {}
+    for name, plan in plans.items():
+        key = (plan.act_mode, plan.layout)
+        stage = stages.get(key)
+        if stage is None:
+            stage = stage_a(x, plan.act_mode, plan.layout)
+            stages[key] = stage
+        outputs[name] = apply_plan(getattr(module, name), stage, plan)
+    return outputs
+
+
+def _make_patched_muse_attention(orig_call):
+    def patched(self, x, mask=None, cache=None):
+        config = getattr(self, _CONFIG_ATTR, None)
+        if (
+            config is None
+            or x.ndim < 3
+            or x.shape[-2] <= 1
+            or x.shape[-2] < config.min_tokens
+        ):
+            return orig_call(self, x, mask=mask, cache=cache)
+        o_plan = classify_linear(self.o_proj)
+        if o_plan is None:
+            return orig_call(self, x, mask=mask, cache=cache)
+        projections = oq_a8_muse_projections(
+            self, x, ("q_proj", "k_proj", "v_proj", "gate_proj")
+        )
+        if projections is None:
+            return orig_call(self, x, mask=mask, cache=cache)
+
+        from mlx_vlm.models.muse_glimmer import language as muse_language
+
+        batch, length, _ = x.shape
+        queries = projections["q_proj"].reshape(
+            batch, length, self.n_heads, self.head_dim
+        )
+        keys = projections["k_proj"].reshape(
+            batch, length, self.n_kv_heads, self.head_dim
+        )
+        values = projections["v_proj"].reshape(
+            batch, length, self.n_kv_heads, self.head_dim
+        )
+
+        queries = self.qk_norm(queries)
+        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
+            queries.dtype
+        )
+        queries = queries.transpose(0, 2, 1, 3)
+        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+        values = values.transpose(0, 2, 1, 3)
+
+        if self.use_rope:
+            offset = cache.offset if cache is not None else 0
+            queries = self.rope(queries, offset=offset)
+            keys = self.rope(keys, offset=offset)
+
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+
+        output = muse_language._attention_sdpa(
+            queries,
+            keys,
+            values,
+            cache=cache,
+            scale=self.scale,
+            mask=mask,
+            sliding_window=self.sliding_window,
+        )
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        output = output * mx.sigmoid(projections["gate_proj"])
+        return apply_plan(
+            self.o_proj,
+            stage_a(output, o_plan.act_mode, o_plan.layout),
+            o_plan,
+        )
+
+    return patched
+
+
+_MUSE_PATCHED = False
+
+
+def _patch_muse_glimmer_a8() -> bool:
+    global _MUSE_PATCHED
+    if _MUSE_PATCHED:
+        return True
+    if not muse_compat_applied():
+        return False
+
+    module_name = "mlx_vlm.models.muse_glimmer.language"
+    module = importlib.import_module(module_name)
+    patched = _patch_mlp_class(module_name, "MLP")
+    attn_cls = getattr(module, "Attention", None)
+    if attn_cls is not None and not getattr(attn_cls, "_omlx_oq_a8_patched", False):
+        orig = attn_cls.__call__
+        attn_cls.__call__ = _make_patched_muse_attention(orig)
+        attn_cls._omlx_oq_a8_patched = True
+        attn_cls._omlx_oq_a8_original_call = orig
+        patched = True
+    _MUSE_PATCHED = patched
+    return patched
 
 
 def _patch_mlp_class(module_name: str, class_name: str) -> bool:
-    import importlib
-
     try:
         module = importlib.import_module(module_name)
     except ImportError:
@@ -611,12 +708,17 @@ def apply_qwen35_oq_a8_patch(
     config = OqA8Config(min_tokens=floor)
 
     tagged = _tag_modules(model, config) if model is not None else 0
+    if model is not None:
+        # The routed-expert Gate+Up follows the same per-model opt-in.
+        tag_routed_a8_modules(model, floor)
 
     if not _MLP_PATCHED:
         patched = False
         for module_name, class_name in _MLP_TARGETS:
             patched |= _patch_mlp_class(module_name, class_name)
         _MLP_PATCHED = patched
+
+    muse_patched = _patch_muse_glimmer_a8()
 
     if not _GDN_REGISTERED:
         try:
@@ -631,13 +733,14 @@ def apply_qwen35_oq_a8_patch(
         except Exception:
             logger.debug("oq_a8: GDN backend not registered", exc_info=True)
 
-    if _MLP_PATCHED or _GDN_REGISTERED:
+    if _MLP_PATCHED or _GDN_REGISTERED or muse_patched:
         logger.info(
-            "oQ A8 prefill kernels enabled (mlp=%s, gdn=%s, modules=%d, "
+            "oQ A8 prefill kernels enabled (mlp=%s, gdn=%s, muse=%s, modules=%d, "
             "min_tokens=%d)",
             _MLP_PATCHED,
             _GDN_REGISTERED,
+            muse_patched,
             tagged,
-            _min_tokens(config),
+            config.min_tokens,
         )
-    return _MLP_PATCHED or _GDN_REGISTERED
+    return _MLP_PATCHED or _GDN_REGISTERED or muse_patched

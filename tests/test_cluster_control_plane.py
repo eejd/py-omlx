@@ -256,12 +256,12 @@ def test_worker_authenticates_payload_before_unpickling():
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EPERM, errno.ETIMEDOUT])
-def test_auto_transport_falls_back_before_coordinator_deadline(
+def test_auto_transport_uses_system_proxy_after_direct_failure(
     monkeypatch, error_number
 ):
     port = _free_port()
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_TRANSPORT", "auto")
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_PROXY_PYTHON", sys.executable)
+    connect_timeout = 5
+    monkeypatch.setattr(proxy_module, "_SYSTEM_PYTHON", sys.executable)
     # Exercise the non-loopback macOS policy using a real local coordinator.
     monkeypatch.setattr(proxy_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(
@@ -275,9 +275,7 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
 
     def connect(stream, address):
         if threading.current_thread() is worker_thread and address[1] == port:
-            attempts.append(address)
-            if error_number == errno.ETIMEDOUT:
-                threading.Event().wait(stream.gettimeout())
+            attempts.append(stream.gettimeout())
             raise OSError(error_number, "Injected direct connection failure")
         return original_connect(stream, address)
 
@@ -292,7 +290,7 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
                 host="127.0.0.1",
                 port=port,
                 token="test",
-                connect_timeout=2,
+                connect_timeout=connect_timeout,
                 io_timeout=2,
             ) as control:
                 control.broadcast_object({"proxy": "authenticated"})
@@ -308,7 +306,7 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
             host="127.0.0.1",
             port=port,
             token="test",
-            connect_timeout=2,
+            connect_timeout=connect_timeout,
             io_timeout=3,
         ) as control:
             assert control.broadcast_object(None) == {"proxy": "authenticated"}
@@ -316,80 +314,64 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
             proxy = control._stream_proxy
             assert proxy is not None
     finally:
-        thread.join(3)
+        thread.join(connect_timeout + 1)
     assert not thread.is_alive()
     assert failures == []
     assert proxy.process.poll() is not None
-    if error_number in (errno.EACCES, errno.EPERM):
-        assert len(attempts) == 1
+    assert attempts == [1.0]
 
 
-@pytest.mark.parametrize("mode", ["auto", "", "direct", "system-proxy", "invalid"])
-def test_control_transport_overrides_and_validation(monkeypatch, mode):
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_TRANSPORT", mode)
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_PROXY_PYTHON", sys.executable)
-    monkeypatch.setattr(proxy_module, "sys", SimpleNamespace(platform="darwin"))
-    control = RankControlPlane(
-        rank=1,
-        world_size=2,
-        host="10.0.0.1",
-        port=12345,
-        token="test",
+@pytest.mark.parametrize(
+    ("connect_timeout", "probe_timeout"), [(0.5, 0.25), (120, 1.0)]
+)
+def test_transport_fallback_preserves_overall_connection_budget(
+    monkeypatch, connect_timeout, probe_timeout
+):
+    monkeypatch.setattr(
+        control_module, "should_proxy_control_socket", lambda _host: True
     )
-    direct = Mock()
-    proxy = Mock()
-    monkeypatch.setattr(control, "_connect_direct", direct)
-    monkeypatch.setattr(control, "_connect_via_proxy", proxy)
-    if mode == "invalid":
-        with pytest.raises(RuntimeError, match="must be auto"):
-            control._connect_to_coordinator()
-        direct.assert_not_called()
-        proxy.assert_not_called()
-    else:
-        control._connect_to_coordinator()
-        assert direct.call_count == (mode != "system-proxy")
-        assert proxy.call_count == (mode == "system-proxy")
-
-
-@pytest.mark.parametrize("mode", ["auto", "", "direct"])
-def test_transport_fallback_preserves_overall_connection_budget(monkeypatch, mode):
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_TRANSPORT", mode)
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_PROXY_PYTHON", sys.executable)
-    monkeypatch.setattr(proxy_module, "sys", SimpleNamespace(platform="darwin"))
     now = [100.0]
-    monkeypatch.setattr(control_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        control_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
     control = RankControlPlane(
         rank=1,
         world_size=2,
         host="10.0.0.1",
         port=12345,
         token="test",
-        connect_timeout=120,
+        connect_timeout=connect_timeout,
     )
 
-    def fail_direct(*, deadline, allow_proxy):
-        assert deadline == 220.0
-        assert allow_proxy == (mode != "direct")
-        now[0] = 101.0
+    def fail_direct(_address):
+        now[0] += probe_timeout
         raise TimeoutError("Direct connection timed out")
 
+    stream = Mock(spec=socket.socket)
+    stream.connect.side_effect = fail_direct
+    monkeypatch.setattr(
+        control_module,
+        "socket",
+        SimpleNamespace(
+            AF_INET=socket.AF_INET,
+            SOCK_STREAM=socket.SOCK_STREAM,
+            socket=Mock(return_value=stream),
+        ),
+    )
     proxy = Mock()
-    monkeypatch.setattr(control, "_connect_direct", fail_direct)
     monkeypatch.setattr(control, "_connect_via_proxy", proxy)
-    if mode == "direct":
-        with pytest.raises(TimeoutError):
-            control._connect_to_coordinator()
-        proxy.assert_not_called()
-    else:
-        control._connect_to_coordinator()
-        proxy.assert_called_once_with(deadline=220.0)
+
+    control._connect_to_coordinator()
+
+    stream.settimeout.assert_called_once_with(probe_timeout)
+    stream.close.assert_called_once_with()
+    proxy.assert_called_once_with(deadline=100.0 + connect_timeout)
 
 
 def test_auto_transport_does_not_retry_invalid_authentication_via_proxy(monkeypatch):
     monkeypatch.setattr(
         control_module, "should_proxy_control_socket", lambda host: True
     )
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_TRANSPORT", "auto")
     control = RankControlPlane(
         rank=1,
         world_size=2,
@@ -413,7 +395,6 @@ def test_auto_transport_does_not_retry_invalid_authentication_via_proxy(monkeypa
 def test_auto_transport_waits_for_late_listener_without_switching_proxy(
     monkeypatch, listener_delay
 ):
-    monkeypatch.setenv("OMLX_CLUSTER_CONTROL_TRANSPORT", "auto")
     monkeypatch.setattr(
         control_module, "should_proxy_control_socket", lambda host: True
     )

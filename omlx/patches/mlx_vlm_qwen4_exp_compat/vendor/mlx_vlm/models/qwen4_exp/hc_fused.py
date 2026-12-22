@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal kernels for Qwen4 hyper-connection inputs.
 
-Decode (at most 16 BF16 rows) fuses per-stream RMS norm, down/inject
+Decode (at most 16 BF16 or FP16 rows) fuses per-stream RMS norm, down/inject
 projections with activation, and the up projection with stream mixing.
 Prefill fuses the stream norm, silu(down / HC), and the mixing/inject
 epilogue around the down/up projections; on GPUs with tensor units (M5) those
 projections run in hc_prefill_nax's kernels with the epilogues folded in
 (bit-identical to the MLX matmul path), elsewhere on MLX's quantized matmul.
-Both need four streams and affine group-size-64 projections with 4/5/6/8-bit
-weights. FP32 epilogues can round differently from the canonical BF16
-operations.
+Both need four streams and affine group-size-32 or -64 projections with 4/5/6/8-bit
+weights. FP32 epilogues can round differently from the canonical 16-bit
+operations. The rows, norm weight and projection scales share one dtype.
 
 A pending residual write (previous block's branch times its injection gate)
 can be applied inside the stream norm, which also stores the written
@@ -19,38 +19,44 @@ Each kernel specialization is evaluated once to catch lazy compilation errors.
 A failure falls back for the current call only; the NAX prefill projections
 instead fall back to MLX for the process after a failure or a bitwise
 mismatch on first use. Later evaluation errors propagate.
-Disable with OMLX_QWEN4_HC_FUSED=0. OMLX_QWEN4_HC_FUSED_WRITE=0 keeps the
-decode residual writes eager and stops deferring each layer's tail write into
-the next hyper-connection norm. OMLX_QWEN4_HC_DECODE_V2=0 restores the
-three-launch decode kernels (norm, down/inject, up/mix) in place of the
-two-launch ones; both produce the same bits.
+Where the geometry allows, small decode batches take two launches in place of
+the three-launch kernels (norm, down/inject, up/mix); both produce the same bits.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 from itertools import chain
 from operator import is_
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.speculative.ops.linear import _target_verify_linear
+
+from omlx.patches import live_rows
+from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from . import hc_prefill_nax
-from .hc_projection import _HEADER, env_enabled
+from .hc_projection import _HEADER
 
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 16
-_GROUP_SIZE = 64
+# Each projection's group size is a template parameter (GS_D, GS_I, GS_U): the
+# traversal is the same for every group size, only the scale/bias index moves.
+_GROUP_SIZES = (32, 64)
 _SUPPORTED_BITS = (4, 5, 6, 8)
-_DISABLED = not env_enabled("OMLX_QWEN4_HC_FUSED")
-_WRITE_DISABLED = not env_enabled("OMLX_QWEN4_HC_FUSED_WRITE")
+_DTYPES = (mx.bfloat16, mx.float16)
+# Tests flip the flags below to reach the reference paths.
+_DISABLED = False
+_WRITE_DISABLED = False
 # Prefill rows on the tensor units (hc_prefill_nax): three dispatches instead of
-# six, bit-identical. Disable with OMLX_QWEN4_HC_NAX_PREFILL=0.
-_NAX_DISABLED = not env_enabled("OMLX_QWEN4_HC_NAX_PREFILL")
+# six, bit-identical.
+_NAX_DISABLED = False
 _NAX_AVAILABLE: bool | None = None
 _NAX_BROKEN = False
-_DECODE_V2 = env_enabled("OMLX_QWEN4_HC_DECODE_V2")
+_DECODE_V2 = True
 _KERNELS: dict[str, object] = {}
 _VALIDATED: set[tuple] = set()
 _FAILURE_LOGGED = False
@@ -93,7 +99,7 @@ _D_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     constexpr int KS = 4;
     constexpr int SLICE = K / KS;
-    constexpr int GROUPS = K / 64;
+    constexpr int GROUPS = K / GS_D;
     threadgroup float part[KS][8];
     const device T* x = xn + (size_t)row * K;
     const int rg = int(sg & 1);
@@ -105,13 +111,13 @@ _D_SOURCE = r"""
         constexpr int PPT = 2;
         constexpr int VPT = PF * PPT;
         constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int SCALE_STEP = GS_D / VPT;
         const int out_row = int(tg) * 8 + rg * 4;
         const device uint8_t* wp = (const device uint8_t*)down_w
             + out_row * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
-        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / 64)
+        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / GS_D)
             + int(lane) / SCALE_STEP;
-        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / 64)
+        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / GS_D)
             + int(lane) / SCALE_STEP;
         const device T* xp = x + ks * SLICE + int(lane) * VPT;
         float result[4] = {0.0f};
@@ -125,8 +131,8 @@ _D_SOURCE = r"""
                     float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
             }
             wp += BLOCK * BP / PF;
-            sp += BLOCK / 64;
-            bp += BLOCK / 64;
+            sp += BLOCK / GS_D;
+            bp += BLOCK / GS_D;
             xp += BLOCK;
         }
         // Load only lanes inside the tail; all lanes must join simd_sum.
@@ -161,11 +167,12 @@ _D_SOURCE = r"""
         constexpr int PPT = 1;
         constexpr int VPT = PF;
         constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int GROUPS_I = K / GS_I;
+        constexpr int SCALE_STEP = GS_I / VPT;
         const device uint8_t* wp = (const device uint8_t*)inject_w
             + ks * (SLICE * BP / PF) + int(lane) * BP;
-        const device T* sp = inject_s + ks * (SLICE / 64) + int(lane) / SCALE_STEP;
-        const device T* bp = inject_b + ks * (SLICE / 64) + int(lane) / SCALE_STEP;
+        const device T* sp = inject_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
+        const device T* bp = inject_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
         const device T* xp = x + ks * SLICE + int(lane) * VPT;
         float result[HC] = {0.0f};
         float xv[VPT];
@@ -175,11 +182,11 @@ _D_SOURCE = r"""
             for (int r = 0; r < HC; ++r) {
                 result[r] += hc_qdot<VPT, BITS_I>(
                     wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
+                    float(sp[r * GROUPS_I]), float(bp[r * GROUPS_I]), sum);
             }
             wp += BLOCK * BP / PF;
-            sp += BLOCK / 64;
-            bp += BLOCK / 64;
+            sp += BLOCK / GS_I;
+            bp += BLOCK / GS_I;
             xp += BLOCK;
         }
         if (TAIL > 0 && int(lane) * VPT < TAIL) {
@@ -187,7 +194,7 @@ _D_SOURCE = r"""
             for (int r = 0; r < HC; ++r) {
                 result[r] += hc_qdot<VPT, BITS_I>(
                     wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
+                    float(sp[r * GROUPS_I]), float(bp[r * GROUPS_I]), sum);
             }
         }
         for (int r = 0; r < HC; ++r) {
@@ -213,9 +220,9 @@ _U_SOURCE = r"""
     constexpr int PF = hc_pack_factor<BITS_U>();
     constexpr int BP = hc_bytes_per_pack<BITS_U>();
     constexpr int ROW_BYTES = R * BP / PF;
-    constexpr int GROUPS_R = R / 64;
+    constexpr int GROUPS_R = R / GS_U;
     constexpr int CH = 2 * PF;
-    constexpr int CPG = 64 / CH;
+    constexpr int CPG = GS_U / CH;
     const device uint8_t* w = (const device uint8_t*)up_w + (size_t)n * ROW_BYTES;
     const device T* sp = up_s + (size_t)n * GROUPS_R;
     const device T* bp = up_b + (size_t)n * GROUPS_R;
@@ -227,7 +234,7 @@ _U_SOURCE = r"""
         const float sc = float(sp[gq]);
         const float bi = float(bp[gq]);
         for (int c = 0; c < CPG; ++c) {
-            const int e = gq * 64 + c * CH;
+            const int e = gq * GS_U + c * CH;
             float sum = hc_load_vector<T, CH, BITS_U>(a + e, xv);
             acc += hc_qdot<CH, BITS_U>(w + e * BP / PF, xv, sc, bi, sum);
         }
@@ -265,7 +272,8 @@ _NDN_SOURCE_TEMPLATE = r"""
     constexpr int PER = (H + 255) / 256;
     constexpr int KS = 4;
     constexpr int SLICE = K / KS;
-    constexpr int GROUPS = K / 64;
+    constexpr int GROUPS = K / GS_D;
+    constexpr int GROUPS_I = K / GS_I;
     constexpr int PR = R + HC;
     constexpr int ROWS_TG = 8 * RPS;
     constexpr int NDG = R / ROWS_TG;
@@ -312,13 +320,13 @@ _NDN_SOURCE_TEMPLATE = r"""
         constexpr int PPT = 2;
         constexpr int VPT = PF * PPT;
         constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int SCALE_STEP = GS_D / VPT;
         const int out_row = int(g) * ROWS_TG + int(sg) * RPS;
         const device uint8_t* wq = (const device uint8_t*)down_w
             + out_row * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
-        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / 64)
+        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / GS_D)
             + int(lane) / SCALE_STEP;
-        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / 64)
+        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / GS_D)
             + int(lane) / SCALE_STEP;
         const threadgroup T* xp = xs + int(lane) * VPT;
         float result[RPS] = {0.0f};
@@ -332,8 +340,8 @@ _NDN_SOURCE_TEMPLATE = r"""
                     float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
             }
             wq += BLOCK * BP / PF;
-            sp += BLOCK / 64;
-            bp += BLOCK / 64;
+            sp += BLOCK / GS_D;
+            bp += BLOCK / GS_D;
             xp += BLOCK;
         }
         // Load only lanes inside the tail; all lanes must join simd_sum.
@@ -355,13 +363,13 @@ _NDN_SOURCE_TEMPLATE = r"""
         constexpr int ROW_BYTES = K * BP / PF;
         constexpr int VPT = PF;
         constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int SCALE_STEP = GS_I / VPT;
         const int r = int(sg);
         const device uint8_t* wq = (const device uint8_t*)inject_w
             + r * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * BP;
-        const device T* sp = inject_s + r * GROUPS + ks * (SLICE / 64)
+        const device T* sp = inject_s + r * GROUPS_I + ks * (SLICE / GS_I)
             + int(lane) / SCALE_STEP;
-        const device T* bp = inject_b + r * GROUPS + ks * (SLICE / 64)
+        const device T* bp = inject_b + r * GROUPS_I + ks * (SLICE / GS_I)
             + int(lane) / SCALE_STEP;
         const threadgroup T* xp = xs + int(lane) * VPT;
         float result = 0.0f;
@@ -371,8 +379,8 @@ _NDN_SOURCE_TEMPLATE = r"""
             float sum = hc_load_vector_tg<T, VPT, BITS_I>(xp, xv);
             result += hc_qdot<VPT, BITS_I>(wq, xv, float(sp[0]), float(bp[0]), sum);
             wq += BLOCK * BP / PF;
-            sp += BLOCK / 64;
-            bp += BLOCK / 64;
+            sp += BLOCK / GS_I;
+            bp += BLOCK / GS_I;
             xp += BLOCK;
         }
         if (TAIL > 0 && int(lane) * VPT < TAIL) {
@@ -434,9 +442,9 @@ _U2_SOURCE = r"""
     constexpr int PF = hc_pack_factor<BITS_U>();
     constexpr int BP = hc_bytes_per_pack<BITS_U>();
     constexpr int ROW_BYTES = R * BP / PF;
-    constexpr int GROUPS_R = R / 64;
+    constexpr int GROUPS_R = R / GS_U;
     constexpr int CH = 2 * PF;
-    constexpr int CPG = 64 / CH;
+    constexpr int CPG = GS_U / CH;
     constexpr int NC = R / CH;
     constexpr int NCP = NC + 1;
     constexpr int HB = NO / HC;
@@ -517,7 +525,7 @@ _TI_SOURCE = r"""
     constexpr int PF = hc_pack_factor<BITS_I>();
     constexpr int BP = hc_bytes_per_pack<BITS_I>();
     constexpr int ROW_BYTES = K * BP / PF;
-    constexpr int GROUPS = K / 64;
+    constexpr int GROUPS = K / GS_I;
     constexpr int PER = K / 256;
     constexpr int VT = H / PER;
     static_assert(K == HC * H && H % PER == 0 && VT % 32 == 0 && HC * VT == 256,
@@ -547,7 +555,7 @@ _TI_SOURCE = r"""
             for (int e = e0; e < e0 + PER; e += PF) {
                 const float sum = hc_load_vector_tg<T, PF, BITS_I>(xs + e, xv);
                 const int ge = s * H + e;
-                const int g = ge / 64;
+                const int g = ge / GS_I;
                 for (int r = 0; r < HC; ++r) {
                     res[r] += hc_qdot<PF, BITS_I>(
                         (const device uint8_t*)inject_w + r * ROW_BYTES + ge * BP / PF,
@@ -583,7 +591,7 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
     float sum = 0.0f;
     if (bits == 4) {
         for (int i = 0; i < N; i += 4) {
-            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
             xt[i] = x[i];
             xt[i + 1] = x[i + 1] / 16.0f;
             xt[i + 2] = x[i + 2] / 256.0f;
@@ -591,8 +599,8 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
         }
     } else if (bits == 5) {
         for (int i = 0; i < N; i += 8) {
-            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
-                + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
+                + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
             xt[i] = x[i];
             xt[i + 1] = x[i + 1] / 32.0f;
             xt[i + 2] = x[i + 2] / 4.0f;
@@ -604,7 +612,7 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
         }
     } else if (bits == 6) {
         for (int i = 0; i < N; i += 4) {
-            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
             xt[i] = x[i];
             xt[i + 1] = x[i + 1] / 64.0f;
             xt[i + 2] = x[i + 2] / 16.0f;
@@ -621,6 +629,7 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 """
 
 _V2_HEADER = _HEADER + _TG_HEADER
+_GRID_ROW = "int(threadgroup_position_in_grid.z)"
 
 
 def _kernel(
@@ -629,10 +638,11 @@ def _kernel(
     output_names: list[str],
     source: str,
     header: str = "",
+    row: str | None = None,
 ):
     kernel = _KERNELS.get(name)
     if kernel is None:
-        kernel = mx.fast.metal_kernel(
+        options = dict(
             name=name,
             input_names=input_names,
             output_names=output_names,
@@ -640,6 +650,10 @@ def _kernel(
             source=source,
             ensure_row_contiguous=True,
         )
+        if row is None:
+            kernel = mx.fast.metal_kernel(**options)
+        else:
+            kernel = live_rows.kernel(row=row, rows=live_rows.grid_rows(2), **options)
         _KERNELS[name] = kernel
     return kernel
 
@@ -653,10 +667,10 @@ def write_enabled() -> bool:
     return not (_DISABLED or _WRITE_DISABLED)
 
 
-def _quantized_ok(projection) -> bool:
+def _quantized_ok(projection, dtype) -> bool:
     return (
         type(projection) is nn.QuantizedLinear
-        and getattr(projection, "group_size", None) == _GROUP_SIZE
+        and getattr(projection, "group_size", None) in _GROUP_SIZES
         and getattr(projection, "bits", None) in _SUPPORTED_BITS
         and getattr(projection, "mode", "affine") == "affine"
         and "bias" not in projection
@@ -664,8 +678,8 @@ def _quantized_ok(projection) -> bool:
         and projection.weight.dtype == mx.uint32
         and isinstance(getattr(projection, "scales", None), mx.array)
         and isinstance(getattr(projection, "biases", None), mx.array)
-        and projection.scales.dtype == mx.bfloat16
-        and projection.biases.dtype == mx.bfloat16
+        and projection.scales.dtype == dtype
+        and projection.biases.dtype == dtype
     )
 
 
@@ -686,7 +700,7 @@ def _rows_of(hyper_input) -> int | None:
     if not (
         isinstance(hyper_input, mx.array)
         and hyper_input.ndim == 3
-        and hyper_input.dtype == mx.bfloat16
+        and hyper_input.dtype in _DTYPES
     ):
         return None
     return hyper_input.shape[0] * hyper_input.shape[1]
@@ -702,7 +716,6 @@ def compatible(module, hyper_input) -> bool:
     shape = hyper_input.shape
     return (
         len(shape) == 3
-        and hyper_input.dtype == mx.bfloat16
         and 1 <= shape[0] * shape[1] <= MAX_ROWS
         and _layout_compatible(module, hyper_input)
     )
@@ -720,15 +733,17 @@ def prefill_compatible(module, hyper_input) -> bool:
 
 
 def _layout_compatible(module, hyper_input) -> bool:
-    if not _static_layout_compatible(module):
+    if _static_layout_dtype(module) != hyper_input.dtype:
         return False
     if hyper_input.shape[2] != module.hc_count * module.hidden_size:
         return _ineligible(f"input width {hyper_input.shape[2]}")
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
-def _static_layout_compatible(module) -> bool:
-    """Cached per module; any reassigned child, weight, scale or bias re-checks.
+def _static_layout_dtype(module):
+    """The module's compute dtype, or False for an unsupported layout.
+
+    Cached per module; any reassigned child, weight, scale or bias re-checks.
 
     The key is the identity of every value of the module and of its child
     modules, compared with ``is`` (``id()`` raises an audit event per call).
@@ -737,18 +752,19 @@ def _static_layout_compatible(module) -> bool:
     """
     cached = module.__dict__.get("_omlx_hc_layout")
     if cached is not None:
-        children, refs, ok = cached
+        children, refs, dtype = cached
         current = tuple(chain(dict.values(module), *map(dict.values, children)))
         if len(current) == len(refs) and all(map(is_, current, refs)):
-            return ok
-    ok = _check_static_layout(module)
+            return dtype
+    dtype = _check_static_layout(module)
     children = [value for value in dict.values(module) if isinstance(value, nn.Module)]
     refs = tuple(chain(dict.values(module), *map(dict.values, children)))
-    module.__dict__["_omlx_hc_layout"] = (children, refs, ok)
-    return ok
+    module.__dict__["_omlx_hc_layout"] = (children, refs, dtype)
+    return dtype
 
 
-def _check_static_layout(module) -> bool:
+def _check_static_layout(module):
+    """The hc_norm weight dtype when the whole layout is supported, else False."""
     if hasattr(module, "input_inject_weight"):
         return _ineligible("combined input projection layout")
     hc_count = getattr(module, "hc_count", None)
@@ -771,22 +787,24 @@ def _check_static_layout(module) -> bool:
         norm is not None
         and getattr(norm, "group_size", None) == hidden
         and isinstance(getattr(norm, "weight", None), mx.array)
-        and norm.weight.dtype == mx.bfloat16
+        and norm.weight.dtype in _DTYPES
         and norm.weight.shape == (hc_count * hidden,)
     ):
         return _ineligible("hc_norm layout")
+    dtype = norm.weight.dtype
     if not (
-        _quantized_ok(getattr(module, "input_mix_weight_down", None))
-        and _quantized_ok(getattr(module, "input_mix_weight_up", None))
+        _quantized_ok(getattr(module, "input_mix_weight_down", None), dtype)
+        and _quantized_ok(getattr(module, "input_mix_weight_up", None), dtype)
     ):
         return _ineligible(
-            "projection quantisation (need affine group-size-64 4/5/6/8-bit with bf16 scales)"
+            "projection quantisation (need affine group-size-32/64 4/5/6/8-bit "
+            "with scales in the hc_norm dtype)"
         )
     if "block_inject_weight" in module and not _quantized_ok(
-        module.block_inject_weight
+        module.block_inject_weight, dtype
     ):
         return _ineligible("block_inject_weight quantisation")
-    return True
+    return dtype
 
 
 def _eps_array(module) -> mx.array:
@@ -906,14 +924,24 @@ def _pack_factor(bits: int) -> int:
     return 8 if bits == 5 else (4 if bits == 6 else 32 // bits)
 
 
-# Two-launch decode geometry, tuned on an 80-core M5 Ultra; none of it changes an
-# output bit. Down rows per simdgroup: 1 for one or two rows (more threadgroups),
-# 2 above. From 7 rows on, the per-row threadgroups re-read the weights more
+# Two-launch decode geometry, tuned on an 80-core M5 Ultra and a 40-core M5 Max
+# (GPU class 's'); none of it changes an output bit. Down rows per simdgroup: 1
+# for one or two rows (more threadgroups), 2 above; on the M5 Max 2 from two rows
+# and 4 from four. Up rows per threadgroup: 32; on the M5 Max 128 from two rows, a
+# quarter of the threadgroups, each combining the slice sums once for four times
+# the rows. From 7 rows on, the per-row threadgroups re-read the weights more
 # often than the three-launch kernels, which are then as fast or faster.
 _V2_MAX_ROWS = 6
-_V2_UP_OUTPUTS = 32
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
+
+
+@functools.lru_cache(maxsize=None)
+def _gpu_class() -> str:
+    try:
+        return str(mx.device_info().get("architecture", ""))[-1:]
+    except Exception:
+        return ""
 
 
 def _up_chunks(bits: int, lowrank: int) -> int:
@@ -921,7 +949,13 @@ def _up_chunks(bits: int, lowrank: int) -> int:
 
 
 def _down_rps(rows: int) -> int:
+    if _gpu_class() == "s":
+        return 1 if rows == 1 else (2 if rows < 4 else 4)
     return 1 if rows <= 2 else 2
+
+
+def _up_outputs(rows: int) -> int:
+    return 128 if rows > 1 and _gpu_class() == "s" else 32
 
 
 def _down_row_groups(lowrank: int, inject: bool, rps: int) -> int:
@@ -936,12 +970,12 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
     chunks = _up_chunks(up_bits, lowrank)
     return (
         _DECODE_V2
-        and rows <= _V2_MAX_ROWS
+        and (rows <= _V2_MAX_ROWS or live_rows.active(rows))
         and hc == 4
         and lowrank % (8 * rps) == 0
         and -(-hidden // 256) <= _down_row_groups(lowrank, inject, rps)
         and hidden * 2 + 32 <= _TG_MEMORY_BYTES
-        and lowrank * 2 + _V2_UP_OUTPUTS * (chunks + 1) * 4 <= _TG_MEMORY_BYTES
+        and lowrank * 2 + _up_outputs(rows) * (chunks + 1) * 4 <= _TG_MEMORY_BYTES
         and chunks <= _V2_UP_THREADS
     )
 
@@ -968,6 +1002,8 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
             ("T", dtype),
             ("BITS_D", down.bits),
             ("BITS_I", tensors.bits),
+            ("GS_D", down.group_size),
+            ("GS_I", tensors.group_size),
             ("K", width),
             ("H", hidden),
             ("R", lowrank),
@@ -987,6 +1023,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
             ["xn", "parts"],
             _NDN_SOURCE,
             header=_V2_HEADER,
+            row=_GRID_ROW,
         )(inputs=[flat, *inputs], output_shapes=shapes, output_dtypes=types, **launch)
         return None, normed, parts
     written, normed, parts = _kernel(
@@ -995,6 +1032,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         ["y_out", "xn", "parts"],
         _NDNW_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[flat, *operands, *inputs],
         output_shapes=[(rows, width), *shapes],
@@ -1008,26 +1046,29 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
     """(mixed, inj): slice-sum combine and activations, then the up projection and stream mix."""
     chunks = _up_chunks(up.bits, lowrank)
     threads = chunks * (_V2_UP_THREADS // chunks)
+    outputs = _up_outputs(rows)
     return _kernel(
         "omlx_qwen4_hc_decode_up",
         ["xn", "parts", "up_w", "up_s", "up_b"],
         ["mixed", "inj"],
         _U2_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
         template=[
             ("T", dtype),
             ("BITS_U", up.bits),
+            ("GS_U", up.group_size),
             ("K", hc * hidden),
             ("R", lowrank),
             ("HC", hc),
             ("H", hidden),
             ("INJ", int(inject)),
-            ("NO", _V2_UP_OUTPUTS),
+            ("NO", outputs),
             ("TGS", threads),
         ],
-        grid=(threads, hc * hidden // _V2_UP_OUTPUTS, rows),
+        grid=(threads, hc * hidden // outputs, rows),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, hidden), (rows, hc)],
         output_dtypes=[dtype, dtype],
@@ -1036,6 +1077,7 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
 
 _TAILS: dict[tuple[int, int], object] = {}
 _ACTS: dict[int, object] = {}
+_INJ_ACTS: dict[int, object] = {}
 
 
 def _act(hc: int):
@@ -1044,6 +1086,15 @@ def _act(hc: int):
     if fn is None:
         fn = mx.compile(lambda y: nn.silu(y / hc), shapeless=True)
         _ACTS[hc] = fn
+    return fn
+
+
+def _inj_act(hc: int):
+    """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
+    fn = _INJ_ACTS.get(hc)
+    if fn is None:
+        fn = mx.compile(lambda y: 2 * mx.sigmoid(y / hc), shapeless=True)
+        _INJ_ACTS[hc] = fn
     return fn
 
 
@@ -1077,26 +1128,53 @@ def _nax_available() -> bool:
     return _NAX_AVAILABLE
 
 
-def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
-    """Whether the tensor-unit kernels reproduce this call bit for bit.
-
-    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
-    take that kernel in MLX too, and the inject partials need the tail
-    kernel's whole-pack thread slices.
-    """
+def _nax_layout_ok(module, width: int, inject) -> bool:
+    """Whether the tensor-unit HC kernels support this module's layout."""
     return (
         not _NAX_DISABLED
         and not _NAX_BROKEN
         and inject is not None
         and width % (256 * _pack_factor(inject.bits)) == 0
+        and all(
+            projection.group_size == hc_prefill_nax.GROUP_SIZE
+            for projection in (
+                module.input_mix_weight_down,
+                module.input_mix_weight_up,
+                inject,
+            )
+        )
         and module.hidden_size % hc_prefill_nax.UP_COLS == 0
-        and hc_prefill_nax.plain_qmm_nax(rows, width)
         and _nax_available()
     )
 
 
-def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inject):
-    """Three-dispatch prefill on the tensor units; None to use the MLX path."""
+def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
+    """Whether the tensor-unit kernels reproduce this prefill call bit for bit.
+
+    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
+    take that kernel in MLX too, every projection must use the tile loop's
+    group size, and the inject partials need the tail kernel's whole-pack
+    thread slices.
+    """
+    return _nax_layout_ok(module, width, inject) and hc_prefill_nax.plain_qmm_nax(
+        rows, width
+    )
+
+
+def _nax_prefill(
+    module,
+    hyper_input,
+    flat,
+    write,
+    rows,
+    hc,
+    hidden,
+    dtype,
+    inject,
+    *,
+    bitwise_validate: bool = True,
+):
+    """Three-dispatch HC forward on the tensor units; None to use the MLX path."""
     global _NAX_BROKEN
     lead = hyper_input.shape[:-1]
     pending = None
@@ -1106,18 +1184,33 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             return None
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     try:
-        written, normed, inj_part = hc_prefill_nax.norm_inject(
-            module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
-        )
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
         if fused_down:
-            act = hc_prefill_nax.down_silu(normed, down, rows, hc)
+            written, inv, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
+                inject, inv=True,
+            )
+            residual = flat if written is None else written
+            norm_w = module.hc_norm.weight
+            act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, residual, inj_part, rows, hc, hidden, inv, norm_w
+            )
         else:
-            # MLX splits K for this few row tiles: keep its kernel.
-            act = nn.silu(down(normed) / hc)
-        mixed, injection = hc_prefill_nax.up_tail(
-            act, up, normed, inj_part, rows, hc, hidden
-        )
+            written, normed, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
+            )
+            if bitwise_validate:
+                # MLX splits K for this few row tiles: keep its kernel.
+                act = nn.silu(down(normed) / hc)
+            else:
+                down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
+                    rows, module.hc_lowrank
+                )
+                act = _act(hc)(down_out)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, normed, inj_part, rows, hc, hidden
+            )
         passthrough = (
             hyper_input if written is None else written.reshape(hyper_input.shape)
         )
@@ -1127,7 +1220,7 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             injection.reshape(*lead, hc),
         )
         signature = (
-            "prefill_nax",
+            "prefill_nax" if bitwise_validate else "verify_nax",
             dtype,
             hc,
             hidden,
@@ -1139,22 +1232,25 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             fused_down,
         )
         if signature not in _VALIDATED:
-            # The kernels repeat MLX's quantized matmul arithmetic: check the
-            # first call of each specialization against the MLX path bit for
-            # bit (an MLX with a different qmm would fail here) and keep the
-            # MLX path for good if they differ.
-            reference = prefill_forward(module, hyper_input, write, nax=False)
-            mx.eval(out, reference)
-            if not all(
-                mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
-                for a, b in zip(out, reference)
-            ):
-                _NAX_BROKEN = True
-                logger.warning(
-                    "Qwen4 tensor-unit hyper-connection prefill kernels differ "
-                    "from this MLX's quantized matmul; using the MLX matmul path"
-                )
-                return reference
+            if bitwise_validate:
+                # The kernels repeat MLX's quantized matmul arithmetic: check
+                # the first call of each specialization against the MLX path
+                # bit for bit (an MLX with a different qmm would fail here)
+                # and keep the MLX path for good if they differ.
+                reference = prefill_forward(module, hyper_input, write, nax=False)
+                mx.eval(out, reference)
+                if not all(
+                    mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+                    for a, b in zip(out, reference)
+                ):
+                    _NAX_BROKEN = True
+                    logger.warning(
+                        "Qwen4 tensor-unit hyper-connection prefill kernels differ "
+                        "from this MLX's quantized matmul; using the MLX matmul path"
+                    )
+                    return reference
+            else:
+                mx.eval(out)
             _VALIDATED.add(signature)
     except Exception as exc:  # noqa: BLE001 - optional native path
         _NAX_BROKEN = True
@@ -1165,6 +1261,37 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
         )
         return None
     return out
+
+
+def verify_forward(module, hyper_input, write=None):
+    """Fused hyper-connection forward for armed non-row-exact verify (> MAX_ROWS).
+
+    On M5 NAX hosts, runs norm_inject, the split-K/verify down projection, and
+    NAX up_tail (128+ column tiles saturating the GPU, avoiding the 4-tile
+    down_silu occupancy cliff at <= 64 rows). Elsewhere falls back to the
+    4-dispatch MLX prefill path (fused write-norm and tail+inject).
+    """
+    hc, hidden = module.hc_count, module.hidden_size
+    width = hc * hidden
+    rows = _rows_of(hyper_input)
+    inject = module.block_inject_weight if "block_inject_weight" in module else None
+    if _nax_layout_ok(module, width, inject):
+        flat = hyper_input.reshape(rows, width)
+        fused = _nax_prefill(
+            module,
+            hyper_input,
+            flat,
+            write,
+            rows,
+            hc,
+            hidden,
+            hyper_input.dtype,
+            inject,
+            bitwise_validate=False,
+        )
+        if fused is not None:
+            return fused
+    return prefill_forward(module, hyper_input, write, nax=False)
 
 
 def prefill_forward(module, hyper_input, write=None, nax=True):
@@ -1225,6 +1352,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
                 template=[
                     ("T", dtype),
                     ("BITS_I", inject.bits),
+                    ("GS_I", inject.group_size),
                     ("K", width),
                     ("H", hidden),
                     ("HC", hc),
@@ -1244,6 +1372,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             module.hc_lowrank,
             module.input_mix_weight_down.bits,
             inject.bits if inject is not None else None,
+            inject.group_size if inject is not None else None,
             write is not None,
         )
         if signature not in _VALIDATED:
@@ -1318,6 +1447,8 @@ def fused_forward(module, hyper_input, write=None):
                     ("T", dtype),
                     ("BITS_D", down.bits),
                     ("BITS_I", inject.bits if inject is not None else down.bits),
+                    ("GS_D", down.group_size),
+                    ("GS_I", inject.group_size if inject is not None else down.group_size),
                     ("K", width),
                     ("R", lowrank),
                     ("HC", hc),
@@ -1339,6 +1470,7 @@ def fused_forward(module, hyper_input, write=None):
                 template=[
                     ("T", dtype),
                     ("BITS_U", up.bits),
+                    ("GS_U", up.group_size),
                     ("K", width),
                     ("R", lowrank),
                     ("HC", hc),
@@ -1360,6 +1492,9 @@ def fused_forward(module, hyper_input, write=None):
             down.bits,
             up.bits,
             inject.bits if inject is not None else None,
+            down.group_size,
+            up.group_size,
+            inject.group_size if inject is not None else None,
             write is not None,
             v2,
         )
@@ -1386,12 +1521,423 @@ def fused_forward(module, hyper_input, write=None):
         return None
 
 
+def _dense_ok(linear, dtype) -> bool:
+    return (
+        type(linear) is nn.Linear
+        and isinstance(getattr(linear, "weight", None), mx.array)
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+    )
+
+
+def _check_dense_static_layout(module):
+    hidden = getattr(module, "hidden_size", None)
+    lowrank = getattr(module, "hc_lowrank", None)
+    hc_count = getattr(module, "hc_count", None)
+    if not (
+        isinstance(hidden, int)
+        and isinstance(lowrank, int)
+        and isinstance(hc_count, int)
+        and hidden > 0
+        and lowrank > 0
+        and hc_count > 0
+        and hidden % 64 == 0
+        and lowrank % 64 == 0
+    ):
+        return False
+    norm = getattr(module, "hc_norm", None)
+    if not (
+        norm is not None
+        and getattr(norm, "group_size", None) == hidden
+        and isinstance(getattr(norm, "weight", None), mx.array)
+        and norm.weight.dtype in _DTYPES
+        and norm.weight.shape == (hc_count * hidden,)
+    ):
+        return False
+    dtype = norm.weight.dtype
+    if not (
+        _dense_ok(getattr(module, "input_mix_weight_down", None), dtype)
+        and _dense_ok(getattr(module, "input_mix_weight_up", None), dtype)
+    ):
+        return False
+    if "block_inject_weight" in module and not _dense_ok(
+        module.block_inject_weight, dtype
+    ):
+        return False
+    return dtype
+
+
+def dense_compatible(module, hyper_input: mx.array) -> bool:
+    rows = _rows_of(hyper_input)
+    if not enabled() or hyper_input.ndim != 3 or rows is None or rows <= 0:
+        return False
+    if mx.default_device() != mx.gpu:
+        return False
+    dtype = cached_per_module(
+        module, "_omlx_hc_dense_layout", _check_dense_static_layout
+    )
+    return (
+        hyper_input.dtype == dtype
+        and hyper_input.shape[-1] == module.hc_count * module.hidden_size
+    )
+
+
+_DENSE_V2_MAX_ROWS = MAX_ROWS
+_DENSE_UP_HPS = 2
+
+# Exact MLX 0.32 Sigmoid in T (verified across all 65,536 bf16 and fp16 values).
+_DENSE_V2_HEADER = r"""
+inline half omlx_hc_sigmoid(half x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat omlx_hc_sigmoid(bfloat x) {
+    const float g = float(x);
+    const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+    const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+    return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
+"""
+
+# Dense BF16/FP16 down/inject + activation (MLX gemv_t BN=8, K >= 16*R,
+# K % 1024 == 0) and up + stream mix (MLX gemv_t BN=1 + _tail), bit-identical
+# to canonical dense_forward across 1..16 decode/verify rows.
+# Threadgroup (y=row, z=g) keeps consecutive verify rows on the same weight
+# rows back to back for L1/L2 reuse without templating M or dividing gy.
+_DENSE_DOWN_SOURCE = r"""
+    const int row = int(threadgroup_position_in_grid.y);
+    const int g = int(threadgroup_position_in_grid.z);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int NDG = R / RPS;
+    constexpr int MAXR = RPS > HC ? RPS : HC;
+    static_assert(K % 1024 == 0 && R % RPS == 0 && MAXR <= 32, "dense HC down geometry");
+    threadgroup float tgp_res[8 * MAXR];
+    const bool is_down = g < NDG;
+    if (!is_down && INJ == 0) return;
+    const int out_row = g * RPS;
+    const device T* xrow = xn + (size_t)row * K;
+    const device T* wbase = is_down ? (down_w + (size_t)out_row * K) : inject_w;
+    const int nrows = is_down ? RPS : HC;
+    float res[MAXR];
+    for (int r = 0; r < MAXR; ++r) res[r] = 0.0f;
+    for (int i = 0; i < K / 1024; ++i) {
+        const int bn = i * 1024 + (int(sg) * 32 + int(lane)) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(xrow[bn + tn]);
+        for (int r = 0; r < nrows; ++r) {
+            const device T* wl = wbase + (size_t)r * K + bn;
+            T inter[4];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+            for (int tn = 0; tn < 4; ++tn) res[r] += inter[tn] * vc[tn];
+        }
+    }
+    for (int r = 0; r < nrows; ++r) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            res[r] += simd_shuffle_down(res[r], sn);
+        }
+    }
+    if (lane == 0) {
+        for (int r = 0; r < nrows; ++r) tgp_res[sg * MAXR + r] = res[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < nrows) {
+        const int r = int(lane);
+        float total = tgp_res[r];
+        for (int sgn = 1; sgn < 8; ++sgn) total += tgp_res[sgn * MAXR + r];
+        const T d = static_cast<T>(total);
+        const T q = static_cast<T>(float(d) / float(HC));
+        if (is_down) {
+            act[(size_t)row * R + out_row + r] = q * omlx_hc_sigmoid(q);
+        } else {
+            inj[(size_t)row * HC + r] = static_cast<T>(2.0f * float(omlx_hc_sigmoid(q)));
+        }
+    }
+"""
+
+_DENSE_U2_SOURCE = r"""
+    constexpr int NSG = 4;
+    const int row = int(threadgroup_position_in_grid.y);
+    const int hb = int(threadgroup_position_in_grid.z);
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup T acts[R];
+    const device T* act_row = act + (size_t)row * R;
+    for (int i = int(t); i < R; i += NSG * 32) {
+        acts[i] = act_row[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int h0 = (hb * NSG + int(sg)) * HPS;
+    float acc[HPS][HC];
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) acc[j][s] = 0.0f;
+    }
+    for (int i = 0; i < R / 128; ++i) {
+        const int bn = i * 128 + int(lane) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            for (int s = 0; s < HC; ++s) {
+                const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                T inter[4];
+                for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+            }
+        }
+    }
+    if (R % 128 != 0) {
+        const int bn = (R / 128) * 128 + int(lane) * 4;
+        if (bn < R) {
+            float vc[4];
+            for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+            for (int j = 0; j < HPS; ++j) {
+                const int h = h0 + j;
+                for (int s = 0; s < HC; ++s) {
+                    const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                    T inter[4];
+                    for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                    for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+                }
+            }
+        }
+    }
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) {
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc[j][s] += simd_shuffle_down(acc[j][s], sn);
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            const device T* xnr = xn + (size_t)row * K + h;
+            T mix_acc = T(0.0f);
+            for (int s = 0; s < HC; ++s) {
+                const T g = omlx_hc_sigmoid(static_cast<T>(acc[j][s]));
+                const T p = T(float(g) * float(xnr[(size_t)s * H]));
+                mix_acc = (s == 0) ? p : T(float(mix_acc) + float(p));
+            }
+            mixed[(size_t)row * H + h] = T(float(mix_acc) * (1.0f / float(HC)));
+        }
+    }
+"""
+
+
+_DENSE_DOWN_RPS = 4
+
+
+def _dense_decode_v2(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    width = hc * hidden
+    return (
+        _DECODE_V2
+        and 1 <= rows <= _DENSE_V2_MAX_ROWS
+        and hc == 4
+        and width % 1024 == 0
+        and width >= 16 * lowrank
+        and lowrank % _DENSE_DOWN_RPS == 0
+        and 64 < lowrank < 16 * width
+        and lowrank % 4 == 0
+        and lowrank * 2 <= _TG_MEMORY_BYTES
+        and hidden % (4 * _DENSE_UP_HPS) == 0
+    )
+
+
+def _kernel_dense_down(normed, rows, hc, hidden, lowrank, dtype, down, inject):
+    width = hc * hidden
+    ndg = lowrank // _DENSE_DOWN_RPS
+    inj_w = inject["weight"] if inject is not None else down["weight"]
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_down",
+        ["xn", "down_w", "inject_w"],
+        ["act", "inj"],
+        _DENSE_DOWN_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, down["weight"], inj_w],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("R", lowrank),
+            ("HC", hc),
+            ("INJ", 1 if inject is not None else 0),
+            ("RPS", _DENSE_DOWN_RPS),
+        ],
+        grid=(256, rows, ndg + int(inject is not None)),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+
+
+def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_up",
+        ["xn", "act", "up_w"],
+        ["mixed"],
+        _DENSE_U2_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, act, up["weight"]],
+        template=[
+            ("T", dtype),
+            ("K", hc * hidden),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("HPS", _DENSE_UP_HPS),
+        ],
+        grid=(128, rows, hidden // (4 * _DENSE_UP_HPS)),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    return (
+        not _NAX_DISABLED
+        and not _NAX_BROKEN
+        and hc == 4
+        and hidden % hc_prefill_nax.UP_COLS == 0
+        and lowrank % 32 == 0
+        and hc_prefill_nax.plain_qmm_nax(rows, hc * hidden)
+        and _nax_available()
+    )
+
+
+def _nax_dense_up_tail(mix, up, normed, rows: int, hc: int, hidden: int):
+    global _NAX_BROKEN
+    dtype = mix.dtype
+    lowrank = mix.shape[-1]
+    width = hc * hidden
+    try:
+        mixed = hc_prefill_nax.up_tail_dense(
+            mix.reshape(rows, lowrank),
+            up,
+            normed.reshape(rows, width),
+            rows,
+            hc,
+            hidden,
+        ).reshape(*mix.shape[:-1], hidden)
+        signature = ("dense_prefill_nax", dtype, hc, hidden, lowrank)
+        if signature not in _VALIDATED:
+            reference = _tail(hc, hidden)(up(mix), normed)
+            mx.eval(mixed, reference)
+            if not mx.array_equal(
+                mixed.view(mx.uint16), reference.view(mx.uint16)
+            ).item():
+                _NAX_BROKEN = True
+                logger.warning(
+                    "Qwen4 tensor-unit dense hyper-connection prefill kernel "
+                    "differs from this MLX's matmul; using the MLX matmul path"
+                )
+                return reference
+            _VALIDATED.add(signature)
+        return mixed
+    except Exception as exc:
+        _NAX_BROKEN = True
+        logger.warning(
+            "Qwen4 tensor-unit dense hyper-connection prefill kernel failed; "
+            "using the MLX matmul path: %s",
+            exc,
+        )
+        return None
+
+
+def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True):
+    global _FAILURE_LOGGED
+    try:
+        hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
+        width = hc * hidden
+        dtype = hyper_input.dtype
+        rows = _rows_of(hyper_input)
+        flat = hyper_input.reshape(rows, width)
+        inject = module.block_inject_weight if "block_inject_weight" in module else None
+        if write is None:
+            normed = _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=True)
+        else:
+            operands = _write_operands(hyper_input, write, hidden, hc)
+            if operands is None:
+                return None
+            written, normed = _kernel_write_norm(
+                module, flat, *operands, rows, hc, hidden, dtype, precise=True
+            )
+            hyper_input = written.reshape(hyper_input.shape)
+        down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        if (rows == 1 or target_verify) and _dense_decode_v2(
+            rows, hc, hidden, lowrank
+        ):
+            act, inj = _kernel_dense_down(
+                normed, rows, hc, hidden, lowrank, dtype, down, inject
+            )
+            mixed = _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up)
+            signature = (
+                "dense_v2",
+                dtype,
+                hc,
+                hidden,
+                lowrank,
+                inject is not None,
+            )
+            if signature not in _VALIDATED:
+                mx.eval(mixed) if inject is None else mx.eval(mixed, inj)
+                _VALIDATED.add(signature)
+            lead = hyper_input.shape[:-1]
+            mixed = mixed.reshape(*lead, hidden)
+            if inject is None:
+                return mixed if write is None else (mixed, hyper_input)
+            return mixed, hyper_input, inj.reshape(*lead, hc)
+        normed = normed.reshape(hyper_input.shape)
+        if target_verify:
+            down_out = _target_verify_linear(down, normed)
+            mix = _act(hc)(down_out)
+            up_out = _target_verify_linear(up, mix)
+            inj_out = None if inject is None else _target_verify_linear(inject, normed)
+            mixed = _tail(hc, hidden)(up_out, normed)
+        else:
+            if inject is not None:
+                combined_w, (d_rows,) = stacked_weights(
+                    (down, inject), "_omlx_hc_dense_down_inject"
+                )
+                combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
+                mix = _act(hc)(combined[..., :d_rows])
+                inj_out = combined[..., d_rows:]
+            else:
+                mix = _act(hc)(down(normed))
+                inj_out = None
+            mixed = None
+            if nax and _nax_dense_prefill_ok(rows, hc, hidden, lowrank):
+                mixed = _nax_dense_up_tail(mix, up, normed, rows, hc, hidden)
+            if mixed is None:
+                mixed = _tail(hc, hidden)(up(mix), normed)
+        if inj_out is None:
+            return mixed if write is None else (mixed, hyper_input)
+        injection = _inj_act(hc)(inj_out)
+        return mixed, hyper_input, injection
+    except Exception as exc:  # noqa: BLE001
+        if not _FAILURE_LOGGED:
+            _FAILURE_LOGGED = True
+            logger.warning(
+                "Qwen4 fused hyper-connection kernels failed closed; using the "
+                "canonical path: %s",
+                exc,
+            )
+        return None
+
+
 __all__ = [
     "MAX_ROWS",
     "compatible",
+    "dense_compatible",
+    "dense_forward",
     "enabled",
     "fused_forward",
     "prefill_compatible",
     "prefill_forward",
+    "verify_forward",
     "write_enabled",
 ]

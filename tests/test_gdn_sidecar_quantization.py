@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import runpy
 import struct
 import subprocess
 import sys
@@ -848,9 +849,6 @@ def test_rejected_sidecar_degrades_to_a_cache_miss(tmp_path):
         assert store.gdn_decode_failures == 0
 
         arrays, metadata = mx.load(str(staged), return_metadata=True)
-        # Materialize before overwriting the same backing file. MLX 0.32.2
-        # otherwise retains read primitives that fail after the truncate.
-        mx.eval(*arrays.values())
         info = json.loads(metadata["layer_info"])
         info[0]["state_1_original_dtype"] = "bfloat16"
         metadata["layer_info"] = json.dumps(info)
@@ -1360,7 +1358,7 @@ def test_rht_does_not_advance_the_generation_rng():
     assert bool(mx.all(baseline == after))
 
 
-def test_encoded_sidecar_bytes_are_identical_across_processes(tmp_path):
+def test_encoded_sidecar_bytes_are_identical_across_processes(tmp_path, capsys):
     """A separate interpreter must produce byte-identical payload+metadata."""
     script = tmp_path / "encode_once.py"
     script.write_text(
@@ -1395,17 +1393,17 @@ def test_encoded_sidecar_bytes_are_identical_across_processes(tmp_path):
         "sys.stdout.write(h.hexdigest())\n"
     )
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
-    digests = set()
-    for _ in range(2):
-        result = subprocess.run(
-            [sys.executable, str(script)],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=180,
-        )
-        assert result.returncode == 0, result.stderr
-        digests.add(result.stdout.strip())
+    runpy.run_path(str(script))
+    digests = {capsys.readouterr().out.strip()}
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    digests.add(result.stdout.strip())
     assert len(digests) == 1, f"cross-process encoding diverged: {digests}"
     assert len(next(iter(digests))) == 64
 

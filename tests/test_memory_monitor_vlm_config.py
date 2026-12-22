@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import ArraysCache
 
 from omlx.memory_monitor import (
     _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
@@ -25,6 +26,7 @@ from omlx.memory_monitor import (
     estimate_mla_kv_bytes_per_token,
     estimate_qwen4_exp_kv_bytes_per_token,
 )
+from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 
@@ -133,6 +135,21 @@ def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
     assert estimate == 12 * (2 * 2 * 128 * 2 + 128 * 2 + 3 * 8)
 
 
+def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
+    text_config = TextConfig(
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    )
+    sched = _make_scheduler()
+    sched.memory_monitor = MagicMock()
+    sched.model = MagicMock()
+    sched.model.config = ModelConfig(text_config=text_config)
+
+    sched._set_model_info_for_monitor()
+
+    kwargs = sched.memory_monitor.set_model_info.call_args.kwargs
+    assert kwargs["kv_bytes_per_token"] == 8 * (2 * 256 + 128) * 2
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 
@@ -170,6 +187,48 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered * 8 < dense
     # 147GB resident + this gathered gulp stays under the 214GB safety cap.
     assert gathered < 12 * 1024**3
+
+
+def test_qwen4_affine8_admission_prices_packed_qsa_kv():
+    config = SimpleNamespace(
+        model_type="qwen4_exp",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+    )
+    sched = _make_scheduler()
+    sched.model = MagicMock()
+    sched.model.config = config
+    sched.model._language_model = None
+    sched.model.language_model = None
+    del sched.model.args
+    sched.model.make_cache.return_value = [
+        QSAKVCache() if (i + 1) % 4 == 0 else ArraysCache(size=2) for i in range(40)
+    ]
+    sched.memory_monitor = MemoryMonitor(None, eviction_enabled=False)
+    sched._turboquant_kv_bits = 8.0
+    sched._turboquant_kv_scheme = "affine8"
+    sched._turboquant_skip_last = True
+
+    sched._set_model_info_for_monitor()
+
+    assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
+    per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 280
+    assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
+    dequantized_layer = 2 * 2 * 256 * 2 * 131_072
+    assert (
+        sched.memory_monitor.estimate_chunk_transient_bytes(
+            32, 131_072, gathered_core=True
+        )
+        > dequantized_layer
+    )
 
 
 class TestSetModelInfoForMonitorVLMWalk:
@@ -409,6 +468,8 @@ class TestSetModelInfoTurboQuantDtype:
         sched.memory_monitor = MagicMock()
         sched.model = MagicMock()
         sched.model.config = config
+        sched.model._language_model = None
+        sched.model.language_model = None
         sched.model.make_cache.return_value = [KVCache() for _ in range(40)]
         del sched.model.args
         return sched
@@ -421,6 +482,51 @@ class TestSetModelInfoTurboQuantDtype:
 
         kwargs = sched.memory_monitor.set_model_info.call_args.kwargs
         assert kwargs["dtype_size"] == 2
+
+    @pytest.mark.parametrize(
+        "dim,skip_last,scheme,bits,cache_class",
+        [
+            (63, False, "affine4", 4, "Affine4KVCache"),
+            (256, True, "affine8", 8, "Affine8KVCache"),
+        ],
+    )
+    def test_affine_prefill_prices_packed_words_and_fp32_scales(
+        self, dim, skip_last, scheme, bits, cache_class
+    ):
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        from omlx import affine4
+
+        config = SimpleNamespace(
+            num_hidden_layers=64,
+            num_key_value_heads=4,
+            num_attention_heads=24,
+            head_dim=dim,
+        )
+        sched = self._make_sched_with_config(config)
+        sched.model.make_cache.return_value = [
+            KVCache() if (i + 1) % 4 == 0 else ArraysCache(size=2) for i in range(64)
+        ]
+        sched._turboquant_kv_bits = float(bits)
+        sched._turboquant_kv_scheme = scheme
+        sched._turboquant_skip_last = skip_last
+        sched.memory_monitor = MemoryMonitor(None, eviction_enabled=False)
+        sched._set_model_info_for_monitor()
+        native = KVCache()
+        native.update_and_fetch(
+            mx.ones((1, 4, 256, dim), mx.bfloat16),
+            mx.ones((1, 4, 256, dim), mx.bfloat16),
+        )
+        packed = getattr(affine4, cache_class).from_cache(native)
+        expected = (
+            (15 * packed.nbytes + native.nbytes) if skip_last else 16 * packed.nbytes
+        )
+        assert sched.memory_monitor.estimate_prompt_kv_bytes(256) == expected
+        assert sched.memory_monitor.estimate_block_memory(256) == expected
+        # Even a tiny query needs one layer's full unpacked history.
+        workspace = sched.memory_monitor.estimate_chunk_transient_bytes(32, 200000)
+        assert workspace >= 2 * 4 * 200000 * dim * 4
+        assert workspace < 2 * 4 * 200000 * dim * 4 + 128 * 1024**2
 
     def test_turboquant_4bit_without_skip_last_uses_quantized_dtype(self):
         sched = self._make_sched_with_config(_PlainLMConfig())

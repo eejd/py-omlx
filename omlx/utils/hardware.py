@@ -11,6 +11,7 @@ Single source of truth for:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import platform
@@ -252,6 +253,7 @@ def get_mlx_vlm_version() -> str:
 _OWNER_HASH_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
+@functools.cache
 def get_gpu_core_count() -> Optional[int]:
     """Get GPU core count via system_profiler."""
     try:
@@ -269,6 +271,30 @@ def get_gpu_core_count() -> Optional[int]:
     except Exception:
         pass
     return None
+
+
+_GPU_GENERATION: Optional[int] = None
+
+
+def get_apple_gpu_generation() -> int:
+    """Apple GPU family generation from MLX's architecture string.
+
+    ``applegpu_g13s`` -> 13 (M1 class, no native bf16), 14 (M2), 15 (M3),
+    16 (M4), 17 (M5). Returns 0 when Metal or the string is unavailable.
+    """
+    global _GPU_GENERATION
+    if _GPU_GENERATION is None:
+        gen = 0
+        if HAS_MLX:
+            try:
+                arch = str(mx.device_info().get("architecture", ""))
+                match = re.search(r"applegpu_g(\d+)", arch.lower())
+                if match:
+                    gen = int(match.group(1))
+            except Exception:
+                pass
+        _GPU_GENERATION = gen
+    return _GPU_GENERATION
 
 
 def get_io_platform_uuid() -> Optional[str]:

@@ -23,14 +23,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from .config import parse_size
+from .utils.tls import normalize_tls_path, tls_config_error
 
 if TYPE_CHECKING:
     from .scheduler import SchedulerConfig
@@ -39,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 # Settings file version for future migrations
 SETTINGS_VERSION = "1.0"
+
+# Seconds in-flight requests get to finish on SIGINT/SIGTERM. The Mac app kills
+# the server after 10 s, and the engine teardown needs the rest.
+GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
 
 # Default base path
 DEFAULT_BASE_PATH = Path.home() / ".omlx"
@@ -199,20 +205,25 @@ class ServerSettings:
     auto_start_on_launch: bool = True
     burst_decode_mode: str = DEFAULT_BURST_DECODE_MODE
     preserve_mid_system_cache: bool = True
-    qwen4_gdn_decode_wide_proj: bool = False
     distributed_inference_enabled: bool = False
     # Human-readable size, same grammar as cache limits ("100MB", "1GB").
     max_audio_upload_size: str = "100MB"
     # Maximum raw image payload size accepted ("50MB", "100MB").
     max_image_upload_size: str = "50MB"
+    # Cap on any request body. It never drops below the upload limits.
+    max_request_body_size: str = "512MB"
     # Maximum side length in pixels for VLM input images (0 to disable downscaling).
     max_image_side_length: int = 2048
     # Seconds between trivial GPU kernels submitted while a model is loaded
     # but idle, so the GPU stays out of its idle power state (the first
     # command buffer after ~1s+ of GPU idle stalls for up to seconds on
-    # large resident models). Ticks stop after 5 minutes without requests.
-    # 0 disables.
+    # large resident models). Ticks stop after gpu_keep_warm_idle_window
+    # seconds without requests. 0 disables.
     gpu_keep_warm_interval: float = 0.5
+    # Seconds without requests after which the keep-warm ticks stop (default
+    # 5 minutes). A client that talks to the server less often than this pays
+    # the first-command stall on every request; raise it to cover that gap.
+    gpu_keep_warm_idle_window: float = 300.0
 
     def max_audio_upload_bytes(self) -> int:
         """Configured audio upload limit in bytes. Non-positive sizes raise ValueError."""
@@ -226,6 +237,13 @@ class ServerSettings:
         size = parse_size(self.max_image_upload_size)
         if size <= 0:
             raise ValueError("max_image_upload_size must be positive")
+        return size
+
+    def max_request_body_bytes(self) -> int:
+        """Configured transport-level request body cap in bytes."""
+        size = parse_size(self.max_request_body_size)
+        if size <= 0:
+            raise ValueError("max_request_body_size must be positive")
         return size
 
     def to_dict(self) -> dict[str, Any]:
@@ -246,15 +264,18 @@ class ServerSettings:
             auto_start_on_launch=data.get("auto_start_on_launch", True),
             burst_decode_mode=data.get("burst_decode_mode", DEFAULT_BURST_DECODE_MODE),
             preserve_mid_system_cache=data.get("preserve_mid_system_cache", True),
-            qwen4_gdn_decode_wide_proj=data.get("qwen4_gdn_decode_wide_proj", False),
             distributed_inference_enabled=data.get(
                 "distributed_inference_enabled",
                 False,
             ),
             max_audio_upload_size=data.get("max_audio_upload_size", "100MB"),
             max_image_upload_size=data.get("max_image_upload_size", "50MB"),
+            max_request_body_size=data.get("max_request_body_size", "512MB"),
             max_image_side_length=data.get("max_image_side_length", 2048),
             gpu_keep_warm_interval=float(data.get("gpu_keep_warm_interval", 0.5)),
+            gpu_keep_warm_idle_window=float(
+                data.get("gpu_keep_warm_idle_window", 300.0)
+            ),
         )
 
 
@@ -268,6 +289,7 @@ class ModelSettings:
     hide_helper_models: bool = (
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
+    single_model_mode: bool = False
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -304,6 +326,7 @@ class ModelSettings:
             "model_dir": self.model_dirs[0] if self.model_dirs else self.model_dir,
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
+            "single_model_mode": self.single_model_mode,
         }
 
     @classmethod
@@ -318,7 +341,12 @@ class ModelSettings:
             model_dir=data.get("model_dir"),
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
+            single_model_mode=data.get("single_model_mode", False),
         )
+
+
+ConcurrentPriority = Literal["prefill", "balanced", "decode"]
+CONCURRENT_PRIORITIES: tuple[str, ...] = get_args(ConcurrentPriority)
 
 
 @dataclass
@@ -336,15 +364,22 @@ class SchedulerSettings:
     #   "speed" — never shrink; keep full-size steps and only admit prompts
     #     that fit at full speed (smaller effective context limit).
     prefill_priority: str = "context"
-    # When True (default), prefill yields GPU time to running decodes:
-    # prompts are force-chunked under contention, chunks are capped while
-    # any engine decodes, and each chunk accrues a decode time debt repaid
-    # before the next chunk runs. Off restores the pre-fairness behavior.
-    decode_fairness: bool = True
+    # How prefill shares the GPU with running decodes:
+    #   "prefill" - no decode fairness; prefill runs to completion.
+    #   "balanced" (default) - fairness with the adaptive debt ratio.
+    #   "decode" - fairness with the fixed debt ratio.
+    concurrent_priority: str = "balanced"
+
+    @property
+    def decode_fairness(self) -> bool:
+        return self.concurrent_priority != "prefill"
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
-        return asdict(self)
+        data = asdict(self)
+        # Older builds read only this switch after a downgrade.
+        data["decode_fairness"] = self.decode_fairness
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SchedulerSettings:
@@ -361,12 +396,18 @@ class SchedulerSettings:
         prefill_priority = data.get("prefill_priority", "context")
         if prefill_priority not in ("context", "speed"):
             prefill_priority = "context"
+        concurrent_priority = data.get("concurrent_priority")
+        if concurrent_priority not in CONCURRENT_PRIORITIES:
+            # Older settings stored only the decode_fairness switch.
+            concurrent_priority = (
+                "balanced" if data.get("decode_fairness", True) else "prefill"
+            )
         return cls(
             max_concurrent_requests=value,
             embedding_batch_size=embedding_batch_size,
             chunked_prefill=bool(data.get("chunked_prefill", False)),
             prefill_priority=prefill_priority,
-            decode_fairness=bool(data.get("decode_fairness", True)),
+            concurrent_priority=concurrent_priority,
         )
 
 
@@ -394,6 +435,11 @@ class CacheSettings:
     gdn_ssd_split_enabled: bool | None = None
     gdn_ssd_pending_max_size: str = "512MB"
     gdn_sidecar_state_dtype: str = "fp32"
+    # Runtime-only: the configured dir that GlobalSettings.ensure_directories()
+    # could not create, e.g. on a disconnected external drive.
+    unavailable_ssd_cache_dir: Path | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def get_gdn_snapshot_storage(self) -> str:
         """Return the user-facing GDN storage policy."""
@@ -443,6 +489,13 @@ class CacheSettings:
         if self.ssd_cache_dir:
             return Path(self.ssd_cache_dir).expanduser().resolve()
         return base_path / "cache"
+
+    def is_ssd_cache_dir_unavailable(self) -> bool:
+        """Return whether the configured SSD cache dir was unavailable at startup."""
+        return bool(self.ssd_cache_dir) and (
+            Path(self.ssd_cache_dir).expanduser().resolve()
+            == self.unavailable_ssd_cache_dir
+        )
 
     def get_ssd_cache_max_size_bytes(self, base_path: Path) -> int:
         """
@@ -540,6 +593,12 @@ class CacheSettings:
 
 MemoryGuardTier = Literal["safe", "balanced", "aggressive", "custom"]
 VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"}
+
+# KV cache storage formats `splash serve --kv-format` accepts.
+SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
+# Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
+SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
+SPLASH_MAX_CONCURRENT_REQUESTS = 64
 
 
 @dataclass
@@ -702,12 +761,14 @@ class HuggingFaceSettings:
 
     endpoint: str = ""  # Empty string = use HF default (https://huggingface.co)
     hf_cache_enabled: bool = True
+    token: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "endpoint": self.endpoint,
             "hf_cache_enabled": self.hf_cache_enabled,
+            "token": self.token,
         }
 
     @classmethod
@@ -716,6 +777,7 @@ class HuggingFaceSettings:
         return cls(
             endpoint=data.get("endpoint", ""),
             hf_cache_enabled=data.get("hf_cache_enabled", True),
+            token=data.get("token", ""),
         )
 
 
@@ -761,6 +823,35 @@ class NetworkSettings:
             https_proxy=data.get("https_proxy", ""),
             no_proxy=data.get("no_proxy", ""),
             ca_bundle=data.get("ca_bundle", ""),
+        )
+
+
+@dataclass
+class TLSSettings:
+    """HTTPS listener configuration. Paths point at PEM files."""
+
+    enabled: bool = False
+    port: int = 8443
+    cert_file: str = ""
+    key_file: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "enabled": self.enabled,
+            "port": self.port,
+            "cert_file": self.cert_file,
+            "key_file": self.key_file,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TLSSettings:
+        """Create from dictionary."""
+        return cls(
+            enabled=data.get("enabled", False),
+            port=data.get("port", 8443),
+            cert_file=data.get("cert_file") or "",
+            key_file=data.get("key_file") or "",
         )
 
 
@@ -818,6 +909,7 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    save_to_disk: bool = True
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -838,6 +930,7 @@ class LoggingSettings:
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "save_to_disk": self.save_to_disk,
         }
 
     @classmethod
@@ -846,6 +939,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            save_to_disk=data.get("save_to_disk", True),
         )
 
 
@@ -856,21 +950,27 @@ class UISettings:
     language: str = "en"
     # Admin dashboard block layout. None means the built-in default layout.
     dashboard_layout: dict[str, Any] | None = None
+    # Web UI color token overrides, {"light": {token: hex}, "dark": {...}}.
+    # None means the stock colors.
+    custom_theme: dict[str, dict[str, str]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "language": self.language,
             "dashboard_layout": self.dashboard_layout,
+            "custom_theme": self.custom_theme,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UISettings:
         """Create from dictionary."""
         layout = data.get("dashboard_layout")
+        theme = data.get("custom_theme")
         return cls(
             language=data.get("language", "en"),
             dashboard_layout=layout if isinstance(layout, dict) else None,
+            custom_theme=theme if isinstance(theme, dict) else None,
         )
 
 
@@ -902,6 +1002,10 @@ class ClaudeCodeSettings:
     opus_model: str | None = None
     sonnet_model: str | None = None
     haiku_model: str | None = None
+    # When True, oMLX exposes derived Claude Desktop tier aliases
+    # (claude-opus / claude-sonnet / claude-haiku)
+    # that resolve at runtime to the configured tier models.
+    desktop_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -910,6 +1014,7 @@ class ClaudeCodeSettings:
             "opus_model": self.opus_model,
             "sonnet_model": self.sonnet_model,
             "haiku_model": self.haiku_model,
+            "desktop_enabled": self.desktop_enabled,
         }
 
     @classmethod
@@ -920,6 +1025,7 @@ class ClaudeCodeSettings:
             opus_model=data.get("opus_model"),
             sonnet_model=data.get("sonnet_model"),
             haiku_model=data.get("haiku_model"),
+            desktop_enabled=data.get("desktop_enabled", False),
         )
 
 
@@ -932,6 +1038,8 @@ class IntegrationSettings:
     openclaw_model: str | None = None
     hermes_model: str | None = None
     pi_model: str | None = None
+    omp_model: str | None = None
+    vibe_model: str | None = None
     copilot_model: str | None = None
     dsh_model: str | None = None
     openclaw_tools_profile: str = "coding"
@@ -940,6 +1048,7 @@ class IntegrationSettings:
     markitdown_max_file_size_mb: int = 25
     markitdown_max_files_per_request: int = 5
     markitdown_pdf_processing_engine: str = "markitdown"
+    macos_say_enabled: bool = False
     # "ddgs" (all engines) | "ddgs_custom" | "duckduckgo" | "brave" | "searxng"
     web_search_provider: str = "ddgs"
     web_search_brave_api_key: str = ""
@@ -949,6 +1058,19 @@ class IntegrationSettings:
     web_search_content_mode: str = "snippet"  # "snippet" | "full"
     web_search_content_truncate: bool = True
     web_search_content_max_chars: int = 20000
+    # External engines: Splash (omlx/engine/splash.py). An empty path means
+    # oMLX looks for an installed launcher itself.
+    splash_path: str | None = None
+    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4"
+    splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
+    splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
+    splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
+    splash_sparse_kv_memory_gb: float | None = None  # None = Splash's floor
+    splash_ane_prefill: bool = True
+    splash_max_concurrent_requests: int | None = None  # None = Splash's default
+    splash_strict_thinking: bool = False
+    transformers_engine_enabled: bool = False
+    latest_transformers_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -958,6 +1080,8 @@ class IntegrationSettings:
             "openclaw_model": self.openclaw_model,
             "hermes_model": self.hermes_model,
             "pi_model": self.pi_model,
+            "omp_model": self.omp_model,
+            "vibe_model": self.vibe_model,
             "copilot_model": self.copilot_model,
             "dsh_model": self.dsh_model,
             "openclaw_tools_profile": self.openclaw_tools_profile,
@@ -966,6 +1090,7 @@ class IntegrationSettings:
             "markitdown_max_file_size_mb": self.markitdown_max_file_size_mb,
             "markitdown_max_files_per_request": self.markitdown_max_files_per_request,
             "markitdown_pdf_processing_engine": self.markitdown_pdf_processing_engine,
+            "macos_say_enabled": self.macos_say_enabled,
             "web_search_provider": self.web_search_provider,
             "web_search_brave_api_key": self.web_search_brave_api_key,
             "web_search_searxng_url": self.web_search_searxng_url,
@@ -974,6 +1099,17 @@ class IntegrationSettings:
             "web_search_content_mode": self.web_search_content_mode,
             "web_search_content_truncate": self.web_search_content_truncate,
             "web_search_content_max_chars": self.web_search_content_max_chars,
+            "splash_path": self.splash_path,
+            "splash_kv_format": self.splash_kv_format,
+            "splash_activations": self.splash_activations,
+            "splash_max_memory_gb": self.splash_max_memory_gb,
+            "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": self.splash_sparse_kv_memory_gb,
+            "splash_ane_prefill": self.splash_ane_prefill,
+            "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
+            "splash_strict_thinking": self.splash_strict_thinking,
+            "transformers_engine_enabled": self.transformers_engine_enabled,
+            "latest_transformers_enabled": self.latest_transformers_enabled,
         }
 
     @classmethod
@@ -985,6 +1121,8 @@ class IntegrationSettings:
             openclaw_model=data.get("openclaw_model"),
             hermes_model=data.get("hermes_model"),
             pi_model=data.get("pi_model"),
+            omp_model=data.get("omp_model"),
+            vibe_model=data.get("vibe_model"),
             copilot_model=data.get("copilot_model"),
             dsh_model=data.get("dsh_model"),
             openclaw_tools_profile=data.get("openclaw_tools_profile", "coding"),
@@ -997,6 +1135,7 @@ class IntegrationSettings:
             markitdown_pdf_processing_engine=data.get(
                 "markitdown_pdf_processing_engine", "markitdown"
             ),
+            macos_say_enabled=bool(data.get("macos_say_enabled", False)),
             web_search_provider=data.get("web_search_provider", "ddgs"),
             web_search_brave_api_key=data.get("web_search_brave_api_key", ""),
             web_search_searxng_url=data.get("web_search_searxng_url", ""),
@@ -1009,7 +1148,40 @@ class IntegrationSettings:
             web_search_content_max_chars=data.get(
                 "web_search_content_max_chars", 20000
             ),
+            splash_path=data.get("splash_path") or None,
+            splash_kv_format=data.get("splash_kv_format", "int8"),
+            splash_activations=data.get("splash_activations", "bf16"),
+            splash_max_memory_gb=data.get("splash_max_memory_gb"),
+            splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
+            splash_sparse_kv_memory_gb=data.get("splash_sparse_kv_memory_gb"),
+            splash_ane_prefill=data.get("splash_ane_prefill", True),
+            splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
+            splash_strict_thinking=data.get("splash_strict_thinking", False),
+            transformers_engine_enabled=data.get("transformers_engine_enabled", False),
+            latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )
+
+
+_CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
+
+
+def _describe_setting_changes(
+    before: dict[str, Any], after: dict[str, Any]
+) -> list[str]:
+    changes: list[str] = []
+    for section, values in after.items():
+        if not isinstance(values, dict):
+            continue
+        previous = before[section]
+        for key, value in values.items():
+            old = previous.get(key)
+            if old == value:
+                continue
+            if section in _CREDENTIAL_SECTIONS:
+                changes.append(f"{section}.{key}: (value hidden)")
+            else:
+                changes.append(f"{section}.{key}: {old!r} -> {value!r}")
+    return changes
 
 
 @dataclass
@@ -1035,6 +1207,7 @@ class GlobalSettings:
     huggingface: HuggingFaceSettings = field(default_factory=HuggingFaceSettings)
     modelscope: ModelScopeSettings = field(default_factory=ModelScopeSettings)
     network: NetworkSettings = field(default_factory=NetworkSettings)
+    tls: TLSSettings = field(default_factory=TLSSettings)
     sampling: SamplingSettings = field(default_factory=SamplingSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
     claude_code: ClaudeCodeSettings = field(default_factory=ClaudeCodeSettings)
@@ -1127,6 +1300,8 @@ class GlobalSettings:
                 self.modelscope = ModelScopeSettings.from_dict(data["modelscope"])
             if "network" in data:
                 self.network = NetworkSettings.from_dict(data["network"])
+            if "tls" in data:
+                self.tls = TLSSettings.from_dict(data["tls"])
             if "sampling" in data:
                 self.sampling = SamplingSettings.from_dict(data["sampling"])
             if "logging" in data:
@@ -1457,6 +1632,16 @@ class GlobalSettings:
         if hasattr(args, "ca_bundle") and args.ca_bundle is not None:
             self.network.ca_bundle = args.ca_bundle
 
+        if hasattr(args, "tls_port") and args.tls_port is not None:
+            self.tls.port = args.tls_port
+
+        if hasattr(args, "tls_cert") and args.tls_cert is not None:
+            self.tls.cert_file = normalize_tls_path(args.tls_cert)
+            self.tls.enabled = True
+        if hasattr(args, "tls_key") and args.tls_key is not None:
+            self.tls.key_file = normalize_tls_path(args.tls_key)
+            self.tls.enabled = True
+
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
         if hf_hub_cache := os.getenv("HF_HUB_CACHE"):
@@ -1512,6 +1697,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),
             "claude_code": self.claude_code.to_dict(),
@@ -1524,7 +1710,7 @@ class GlobalSettings:
         self._save_data(data)
 
     def ensure_inference_auth_setting(self) -> None:
-        """Add the manual opt-in default without persisting runtime overrides."""
+        """Add the opt-in default without persisting runtime overrides."""
         path = self.base_path / "settings.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         auth = data.setdefault("auth", {})
@@ -1532,6 +1718,16 @@ class GlobalSettings:
             return
         auth["allow_unauthenticated_inference"] = False
         self.base_path.mkdir(parents=True, exist_ok=True)
+        self._save_data(data)
+
+    def save_setting(
+        self, section: str, key: str, value: bool | int | float | str | None
+    ) -> None:
+        """Set and persist one saved value without persisting runtime overrides."""
+        setattr(getattr(self, section), key, value)
+        path = self.base_path / "settings.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault(section, {})[key] = value
         self._save_data(data)
 
     def _save_data(self, data: dict[str, Any]) -> None:
@@ -1561,14 +1757,17 @@ class GlobalSettings:
             temp_file.unlink(missing_ok=True)
             raise
 
-    def save_cli_overrides(self, args: Any) -> None:
+    def save_cli_overrides(self, args: Any) -> list[str]:
         """Persist explicit non-secret CLI configuration without freezing env state."""
         persisted = type(self)(base_path=self.base_path)
         settings_file = self.base_path / "settings.json"
         if settings_file.exists():
             persisted._load_from_file(settings_file)
+        before = persisted.to_dict()
         persisted._apply_cli_overrides(args, include_api_key=False)
+        changes = _describe_setting_changes(before, persisted.to_dict())
         persisted.save()
+        return changes
 
     def ensure_directories(self) -> None:
         """Create necessary directories if they don't exist."""
@@ -1577,7 +1776,6 @@ class GlobalSettings:
         # Required directories - fatal if creation fails
         required = [
             self.base_path,
-            self.cache.get_ssd_cache_dir(self.base_path),
             self.logging.get_log_dir(self.base_path),
         ]
 
@@ -1590,9 +1788,26 @@ class GlobalSettings:
                     logger.error(f"Failed to create directory {directory}: {e}")
                     raise
 
-        # Model directories - skip unavailable paths (e.g. disconnected external drive)
-        valid_dirs = []
-        for directory in self.model.get_model_dirs(self.base_path):
+        # SSD cache - turn the SSD cache off until restart when the configured
+        # dir is unavailable. Writing to another disk could fill it unnoticed.
+        cache_dir = self.cache.get_ssd_cache_dir(self.base_path)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            if cache_dir == self.base_path / "cache":
+                logger.error(f"Failed to create directory {cache_dir}: {e}")
+                raise
+            if self.cache.unavailable_ssd_cache_dir != cache_dir:
+                logger.warning(
+                    f"SSD cache directory unavailable, SSD cache is off until "
+                    f"restart: {cache_dir} ({e})"
+                )
+            self.cache.unavailable_ssd_cache_dir = cache_dir
+
+        # Keep unavailable model dirs (e.g. disconnected external drive) in the
+        # settings so discovery finds them again after reconnection.
+        model_dirs = self.model.get_model_dirs(self.base_path)
+        for directory in model_dirs:
             if not directory.exists():
                 try:
                     directory.mkdir(parents=True, exist_ok=True)
@@ -1606,12 +1821,9 @@ class GlobalSettings:
             access_error = model_directory_access_error(directory)
             if access_error is not None:
                 logger.warning(f"Model directory unavailable, skipping: {access_error}")
-                continue
 
-            valid_dirs.append(str(directory))
-
-        # Update model_dirs to only include valid paths
-        self.model.model_dirs = valid_dirs
+        # Store resolved paths so they match what the admin API reports.
+        self.model.model_dirs = [str(d) for d in model_dirs]
         self.model.model_dir = None
 
     def validate(self) -> list[str]:
@@ -1629,6 +1841,10 @@ class GlobalSettings:
         # Server validation
         if not 1 <= self.server.port <= 65535:
             errors.append(f"Invalid port: {self.server.port} (must be 1-65535)")
+        if not 1 <= self.tls.port <= 65535:
+            errors.append(f"Invalid TLS port: {self.tls.port} (must be 1-65535)")
+        elif self.tls.enabled and self.tls.port == self.server.port:
+            errors.append("TLS port must differ from the local HTTP port")
 
         from .utils.network import is_valid_bind_host, network_auth_error
 
@@ -1689,8 +1905,24 @@ class GlobalSettings:
         except (AttributeError, TypeError, ValueError) as e:
             errors.append(f"Invalid max_image_upload_size: {e}")
 
+        try:
+            if parse_size(self.server.max_request_body_size) <= 0:
+                errors.append("max_request_body_size must be positive")
+        except (AttributeError, TypeError, ValueError) as e:
+            errors.append(f"Invalid max_request_body_size: {e}")
+
         if self.server.max_image_side_length < 0:
             errors.append("max_image_side_length must be non-negative")
+        if tls_error := tls_config_error(
+            self.tls.enabled, self.tls.cert_file, self.tls.key_file
+        ):
+            errors.append(tls_error)
+        if self.tls.enabled and self.server.distributed_inference_enabled:
+            errors.append("TLS cannot be enabled together with distributed inference")
+        if not math.isfinite(self.server.gpu_keep_warm_interval):
+            errors.append("gpu_keep_warm_interval must be finite")
+        if not math.isfinite(self.server.gpu_keep_warm_idle_window):
+            errors.append("gpu_keep_warm_idle_window must be finite")
 
         # Memory guard tier validation
         if self.memory.memory_guard_tier not in VALID_MEMORY_GUARD_TIERS:
@@ -1835,6 +2067,31 @@ class GlobalSettings:
             errors.append("markitdown_max_files_per_request must be > 0")
         if not str(self.integrations.markitdown_pdf_processing_engine or "").strip():
             errors.append("markitdown_pdf_processing_engine must not be empty")
+        if self.integrations.splash_kv_format not in SPLASH_KV_FORMATS:
+            errors.append(
+                f"splash_kv_format must be one of {sorted(SPLASH_KV_FORMATS)}"
+            )
+        if self.integrations.splash_activations not in SPLASH_ACTIVATIONS:
+            errors.append(
+                f"splash_activations must be one of {sorted(SPLASH_ACTIVATIONS)}"
+            )
+        memory = self.integrations.splash_max_memory_gb
+        if memory is not None and memory <= 0:
+            errors.append("splash_max_memory_gb must be > 0")
+        ssd = self.integrations.splash_ssd_cache_gb
+        if ssd is not None and ssd < 0:
+            errors.append("splash_ssd_cache_gb must be >= 0")
+        sparse_kv = self.integrations.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            errors.append("splash_sparse_kv_memory_gb must be > 0")
+        concurrent = self.integrations.splash_max_concurrent_requests
+        if concurrent is not None and not (
+            1 <= concurrent <= SPLASH_MAX_CONCURRENT_REQUESTS
+        ):
+            errors.append(
+                "splash_max_concurrent_requests must be between 1 and "
+                f"{SPLASH_MAX_CONCURRENT_REQUESTS}"
+            )
 
         # HuggingFace validation
         if self.huggingface.endpoint:
@@ -1885,17 +2142,19 @@ class GlobalSettings:
         # When hot_cache_only=True, PagedSSDCacheManager skips directory init and
         # the writer thread internally — the dir is not used for disk I/O.
         ssd_dir = (
-            self.cache.get_ssd_cache_dir(self.base_path) if self.cache.enabled else None
+            self.cache.get_ssd_cache_dir(self.base_path)
+            if self.cache.enabled and not self.cache.is_ssd_cache_dir_unavailable()
+            else None
         )
 
         return SchedulerConfig(
-            qwen4_gdn_decode_wide_proj=self.server.qwen4_gdn_decode_wide_proj,
             max_num_seqs=self.scheduler.max_concurrent_requests,
             completion_batch_size=self.scheduler.max_concurrent_requests,
             embedding_batch_size=self.scheduler.embedding_batch_size,
             chunked_prefill=self.scheduler.chunked_prefill,
             prefill_speed_priority=(self.scheduler.prefill_priority == "speed"),
             decode_fairness=self.scheduler.decode_fairness,
+            adaptive_decode_share=self.scheduler.concurrent_priority == "balanced",
             initial_cache_blocks=self.cache.initial_cache_blocks,
             paged_ssd_cache_dir=str(ssd_dir) if ssd_dir else None,
             hot_cache_only=self.cache.hot_cache_only,
@@ -1927,6 +2186,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),
             "claude_code": self.claude_code.to_dict(),

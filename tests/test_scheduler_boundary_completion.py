@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise completed hybrid requests through durable prefix reuse."""
 
+import json
+import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -13,8 +17,9 @@ from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
+from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.scheduler import Scheduler, SchedulerConfig, _cache_base_sizes
 
 
 def _tiny_hybrid_model():
@@ -123,6 +128,19 @@ def test_completed_hybrid_boundary_reuses_final_response(
             assert remaining == extended
         else:
             assert table is not None and table.num_tokens == total_tokens
+            if split:
+                sidecars = list(
+                    (tmp_path / "cache" / "_gdn_sidecars").rglob("*.safetensors")
+                )
+                assert len(sidecars) == 1
+                with sidecars[0].open("rb") as checkpoint:
+                    header_size = struct.unpack("<Q", checkpoint.read(8))[0]
+                    header = json.loads(checkpoint.read(header_size))
+                # KV comes from the paged blocks; completion checkpoints
+                # must retain only recurrent state, like prefill checkpoints.
+                assert "layer_0_state_0" in header
+                assert "layer_0_state_1" in header
+                assert not any(key.startswith("layer_1_") for key in header)
             restored = prefix.reconstruct_cache(table)
             assert restored is not None
             assert remaining == [9, 10]
@@ -269,7 +287,7 @@ def _tiny_rotating_model():
     )
 
 
-def _run_through_scheduler(scheduler, tokens, marker, request_id):
+def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
     """Serve one request end to end: prefix lookup, prefill, decode, store."""
     request = Request(
         request_id=request_id,
@@ -278,6 +296,7 @@ def _run_through_scheduler(scheduler, tokens, marker, request_id):
     )
     scheduler.add_request(request)
     request.generation_prompt_start = marker
+    request.system_prefix_end = system_end
     for _ in range(50):
         scheduler.step()
         if request_id not in scheduler.requests:
@@ -295,24 +314,35 @@ def _assert_restored_matches_cold(model, scheduler, prefix, tokens, expected_cac
     assert restored is not None
     assert remaining == tokens[expected_cached:]
     with mx.stream(scheduler._stream):
-        cold = model(mx.array([tokens]), cache=model.make_cache())[:, -1]
+        cache = model.make_cache()
+        if scheduler._turboquant_kv_bits is None:
+            cold = model(mx.array([tokens]), cache=cache)[:, -1]
+        else:
+            # TurboQuant blocks hold the quantized prefix.
+            model(mx.array([tokens[:expected_cached]]), cache=cache)
+            scheduler._apply_turboquant_kv_convert(cache)
+            cold = model(mx.array([remaining]), cache=cache)[:, -1]
         warm = model(mx.array([remaining]), cache=restored)[:, -1]
         mx.eval(cold, warm)
     assert mx.allclose(warm, cold, atol=1e-4)
     prefix.release_cache("probe")
 
 
-@pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize(
-    "kind,split",
-    [("gdn", False), ("gdn", True), ("rotating", False)],
+    "kind,split,chunked",
+    [
+        ("gdn", False, False),
+        ("gdn", True, True),
+        ("rotating", False, True),
+    ],
 )
 def test_prefill_tail_reuse_matches_cold_forward(
-    mock_tokenizer, tmp_path, kind, split, chunked
+    mock_tokenizer, tmp_path, monkeypatch, kind, split, chunked
 ):
     """Tail blocks stored by the scheduler restore the same state a cold forward
     produces, for GDN (embedded and sidecar) and rotating layouts on both
-    prefill paths, across a repeat, an extended prompt, and a second turn."""
+    prefill paths, across a repeat, an extended prompt, a second turn, and a
+    request that shares only the system prefix."""
     mx.random.seed(7)
     if kind == "gdn":
         model = _tiny_hybrid_model()
@@ -371,5 +401,621 @@ def test_prefill_tail_reuse_matches_cold_forward(
         request = _run_through_scheduler(scheduler, second, 13, "turn-2")
         assert request.cached_tokens == 7
         _assert_restored_matches_cold(model, scheduler, prefix, second + [7, 8], 13)
+
+        # Fan-out on a system prefix shorter than a block (a root tail), then
+        # on one whose user turn crosses a boundary. The shared tail survives
+        # the other conversation's later turns.
+        for system in ([20, 21, 22], [20, 21, 22, 23, 24, 25]):
+            n = len(system)
+            other = system + [26, 27, 28, 29]
+            _run_through_scheduler(
+                scheduler, other, len(other) - 1, f"a-{n}", system_end=n
+            )
+            turn = system + [30, 31, 0, 29]
+            for i, extra in enumerate(([], [9, 10, 11, 29], [12, 13, 14, 29])):
+                turn = turn + extra
+                request = _run_through_scheduler(
+                    scheduler, turn, len(turn) - 1, f"b-{n}-{i}", system_end=n
+                )
+                if i == 0:
+                    assert request.cached_tokens == n
+            probe = system + [15, 16, 29]
+            _assert_restored_matches_cold(model, scheduler, prefix, probe, n)
+
+        # Questions on one document: the second leaves the stored prompt at
+        # token 10, off the grid, and its prefill keeps a shared tail there.
+        # The third resumes at it, not at the block boundary below.
+        monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
+        document = list(range(40, 50))
+        _run_through_scheduler(scheduler, document + [51, 52, 53, 29], 13, "question-1")
+        request = _run_through_scheduler(
+            scheduler, document + [60, 61, 62, 29], 13, "question-2"
+        )
+        assert request.cached_tokens == 8
+        assert request.junction_end == 10
+        request = _run_through_scheduler(
+            scheduler, document + [70, 71, 72, 29], 13, "question-3"
+        )
+        assert request.cached_tokens == 10
+        assert request.junction_end == 0
+        table, remaining = prefix.fetch_cache("probe", document + [80, 81, 29])
+        assert table is not None and table.num_tokens == 10
+        assert remaining == [80, 81, 29]
+        prefix.release_cache("probe")
+    finally:
+        scheduler.shutdown()
+
+
+def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
+    """A chunked-prefill scheduler over a tiny model and a real paged SSD cache."""
+    mx.random.seed(7)
+    if kind == "gdn":
+        model = _tiny_hybrid_model()
+        layer_types = ["ArraysCache", "KVCache"]
+    elif kind == "deepseek_v41":
+        from test_deepseek_v41 import load_reference_weights, tiny
+
+        from omlx.patches.deepseek_v41 import apply_patch
+        from omlx.patches.deepseek_v41.language import LanguageModel
+
+        apply_patch()
+        model = LanguageModel(tiny())
+        load_reference_weights(model)
+        layer_types = ["DeepseekV41Cache"] * len(model.layers)
+    else:
+        model = _tiny_rotating_model()
+        layer_types = ["RotatingKVCache", "KVCache"]
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(
+            paged_cache_block_size=4,
+            prefill_step_size=4,
+            chunked_prefill=True,
+            gdn_ssd_split_enabled=split,
+        ),
+    )
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=128, initial_blocks=128, model_name="tiny"
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "cache",
+        max_size_bytes=16 * 1024**2,
+        expected_model_name="tiny",
+        expected_num_layers=len(layer_types),
+        expected_block_size=4,
+        expected_layer_cache_types=layer_types,
+        gdn_ssd_split_enabled=split,
+    )
+    boundary = BoundarySnapshotSSDStore(tmp_path / "cache")
+    prefix = BlockAwarePrefixCache(
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=split,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    scheduler.paged_cache_manager = paged
+    scheduler.paged_ssd_cache_manager = ssd
+    scheduler._boundary_snapshot_store = boundary
+    scheduler.block_aware_cache = prefix
+    # The rig attaches the cache after construction, so add the async writer a
+    # configured paged SSD cache would have.
+    scheduler._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    scheduler._get_stop_tokens = lambda: set()
+    # Non-NAX hosts with 64 GB+ widen Qwen3.5 prefill chunks past these prompts.
+    scheduler._qwen35_prefill_floor = 0
+    # Fairness gates chunks on wall-clock decode time; a slow host would let the
+    # decoding rows finish before the chunked prefill reaches its probe point.
+    scheduler._decode_fairness = False
+    return model, scheduler, prefix
+
+
+@pytest.mark.parametrize(
+    "kind,finish",
+    [
+        ("gdn", "cancel"),
+        ("gdn", "parser_stop"),
+        ("rotating", "cancel"),
+        ("deepseek_v41", "parser_stop"),
+    ],
+)
+def test_requeued_request_stores_each_output_token_once(
+    mock_tokenizer, tmp_path, kind, finish
+):
+    from omlx.request import RequestStatus
+
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    requests = [
+        Request(
+            request_id=str(i),
+            prompt=list(range(3 + i, 13 + i)),
+            sampling_params=SamplingParams(max_tokens=32, temperature=0),
+        )
+        for i in range(2)
+    ]
+    request = requests[0]
+    original_prompt = list(request.prompt)
+    try:
+        for row in requests:
+            scheduler.add_request(row)
+        for _ in range(100):
+            scheduler.step()
+            if min(row.num_output_tokens for row in requests) >= 3:
+                break
+        assert scheduler.request_memory_requeue() == 2
+        for _ in range(100):
+            scheduler.step()
+            if request.num_output_tokens >= 14:
+                break
+        assert request.num_output_tokens == 14
+        tokens = original_prompt + request.output_token_ids
+
+        if finish == "cancel":
+            scheduler.abort_request(request.request_id, keep_cache=True)
+            scheduler.step()
+        else:
+            request.set_finished(RequestStatus.FINISHED_STOPPED)
+            scheduler._cleanup_finished({request.request_id})
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        assert request.request_id not in scheduler.requests
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, tokens + [7, 8], len(tokens)
+        )
+    finally:
+        scheduler.shutdown()
+        scheduler.batch_generator = None
+
+
+def test_memory_requeue_preserves_thinking_budget(mock_tokenizer, tmp_path):
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+
+    def fixed_logits(tokens, logits):
+        result = mx.full(logits.shape, float("-inf"))
+        result[..., 7] = 0.0
+        return result
+
+    scheduler._build_sampler_and_processors = lambda params, request: (
+        lambda logits: mx.argmax(logits, axis=-1),
+        [fixed_logits, ThinkingBudgetProcessor([31], 9)],
+    )
+    requests = [
+        Request(
+            request_id=str(i),
+            prompt=list(range(3 + i, 13 + i)),
+            sampling_params=SamplingParams(max_tokens=24, temperature=0),
+        )
+        for i in range(2)
+    ]
+    streamed = {request.request_id: [] for request in requests}
+
+    def step():
+        for output in scheduler.step().outputs:
+            streamed[output.request_id].extend(output.new_token_ids)
+
+    try:
+        for request in requests:
+            scheduler.add_request(request)
+        for _ in range(100):
+            step()
+            if min(request.num_output_tokens for request in requests) >= 5:
+                break
+        assert scheduler.request_memory_requeue() == 2
+        for _ in range(200):
+            step()
+            if all(request.is_finished() for request in requests):
+                break
+        for request in requests:
+            assert request.memory_requeues == 1
+            assert streamed[request.request_id] == [7] * 8 + [31] + [7] * 15
+            assert request.output_token_ids == streamed[request.request_id]
+    finally:
+        scheduler.shutdown()
+        scheduler.batch_generator = None
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_memory_requeue_resumes_decode_from_stored_prefix(
+    mock_tokenizer, tmp_path, kind
+):
+    """A memory requeue stores two decoding rows and a chunked prefill, resumes
+    them from the paged SSD cache, and streams every token once with the
+    original usage."""
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+
+    prompts = {
+        "a": list(range(3, 13)),
+        "b": list(range(4, 12)),
+        "c": [5 + i % 20 for i in range(30)],
+    }
+    requests = {
+        rid: Request(
+            request_id=rid,
+            prompt=list(tokens),
+            sampling_params=SamplingParams(max_tokens=12, temperature=0),
+        )
+        for rid, tokens in prompts.items()
+    }
+    streamed = {rid: [] for rid in requests}
+    finals = {}
+
+    def step():
+        for output in scheduler.step().outputs:
+            streamed[output.request_id].extend(output.new_token_ids)
+            if output.finished:
+                finals[output.request_id] = output
+
+    try:
+        for rid in ("a", "b"):
+            scheduler.add_request(requests[rid])
+        for _ in range(100):
+            step()
+            if all(len(requests[rid].output_token_ids) >= 5 for rid in ("a", "b")):
+                break
+        scheduler.add_request(requests["c"])
+        for _ in range(100):
+            step()
+            state = scheduler._prefill_states.get("c")
+            if state is not None and _cache_base_sizes(state.cache) >= 8:
+                break
+        prefilled = _cache_base_sizes(scheduler._prefill_states["c"].cache)
+        sent = {rid: len(r.output_token_ids) for rid, r in requests.items()}
+        assert sent["c"] == 0
+
+        assert scheduler.request_memory_requeue() == 3
+        step()
+        for rid, request in requests.items():
+            assert request.memory_requeues == 1
+            assert request.requeued_output_tokens == sent[rid]
+            assert len(request.prompt_token_ids) == len(prompts[rid]) + sent[rid]
+            resumed = request.prompt_token_ids
+            # A decoding row keeps every full block but its last token; a
+            # prefill keeps every block it finished.
+            stored = (len(resumed) - 1) // 4 * 4 if sent[rid] else prefilled // 4 * 4
+            _assert_restored_matches_cold(model, scheduler, prefix, resumed, stored)
+
+        for _ in range(200):
+            step()
+            if len(finals) == len(requests):
+                break
+        for rid, request in requests.items():
+            assert streamed[rid] == request.output_token_ids
+            assert len(streamed[rid]) == 12
+            assert finals[rid].prompt_tokens == len(prompts[rid])
+            assert finals[rid].completion_tokens == 12
+            assert finals[rid].cached_tokens == 0
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_memory_requeue_stops_the_store_of_an_aborted_request(
+    mock_tokenizer, tmp_path, kind, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    requests = {
+        rid: Request(
+            request_id=rid,
+            prompt=list(range(start, start + 20)),
+            sampling_params=SamplingParams(max_tokens=12, temperature=0),
+        )
+        for rid, start in (("a", 3), ("b", 4))
+    }
+    real_store = BlockAwarePrefixCache.store_cache
+    checks = []
+
+    def store(self, store_id, *args, should_stop=None, **kwargs):
+        if should_stop is None:
+            return real_store(self, store_id, *args, **kwargs)
+
+        def stop():
+            if store_id.startswith("a#"):
+                checks.append(store_id)
+                if len(checks) == 3:
+                    scheduler.abort_request("a")
+            return should_stop()
+
+        return real_store(self, store_id, *args, should_stop=stop, **kwargs)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "store_cache", store)
+    try:
+        for request in requests.values():
+            scheduler.add_request(request)
+        for _ in range(100):
+            scheduler.step()
+            if all(len(r.output_token_ids) >= 5 for r in requests.values()):
+                break
+        assert scheduler.request_memory_requeue() == 2
+        scheduler.step()
+        a = requests["a"].prompt_token_ids
+        b = requests["b"].prompt_token_ids
+        _assert_restored_matches_cold(model, scheduler, prefix, a, 8)
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, b, (len(b) - 1) // 4 * 4
+        )
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
+    """A client cancel stores a decoding row's prompt and a chunked prefill's
+    progress for a resend; a cancel under memory pressure stores nothing."""
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    prompts = {
+        "decode": list(range(3, 13)),
+        "pressure": list(range(14, 24)),
+        "prefill": [5 + i % 9 for i in range(30)],
+    }
+    requests = {
+        rid: Request(
+            request_id=rid,
+            prompt=list(tokens),
+            sampling_params=SamplingParams(max_tokens=50, temperature=0),
+        )
+        for rid, tokens in prompts.items()
+    }
+    try:
+        for rid in ("decode", "pressure"):
+            scheduler.add_request(requests[rid])
+        for _ in range(100):
+            scheduler.step()
+            if all(
+                len(requests[r].output_token_ids) >= 3 for r in ("decode", "pressure")
+            ):
+                break
+        scheduler.add_request(requests["prefill"])
+        for _ in range(100):
+            scheduler.step()
+            state = scheduler._prefill_states.get("prefill")
+            if state is not None and _cache_base_sizes(state.cache) >= 8:
+                break
+        prefilled = _cache_base_sizes(scheduler._prefill_states["prefill"].cache)
+
+        scheduler.abort_request("decode", keep_cache=True)
+        scheduler.abort_request("prefill", keep_cache=True)
+        scheduler.step()
+        scheduler._admission_paused = True
+        scheduler.abort_request("pressure", keep_cache=True)
+        scheduler.step()
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        assert not scheduler.requests
+
+        table, _ = prefix.fetch_cache("probe-decode", prompts["decode"])
+        assert table is not None and table.num_tokens >= 8
+        prefix.release_cache("probe-decode")
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompts["decode"], table.num_tokens
+        )
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompts["prefill"], prefilled // 4 * 4
+        )
+        table, _ = prefix.fetch_cache("probe-pressure", prompts["pressure"])
+        assert table is None or table.num_tokens == 0
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    "kind,turboquant", [("gdn", False), ("rotating", False), ("gdn", True)]
+)
+def test_client_cancel_keeps_external_prefill_progress(
+    mock_tokenizer, tmp_path, kind, turboquant
+):
+    """A cancel that lands inside the external prefill loop stores the blocks
+    that loop finished, so a resend restores them. Under TurboQuant they are
+    stored in the quantized decode layout."""
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    scheduler.config.chunked_prefill = False
+    if turboquant:
+        apply_turboquant_attention_patch()
+        scheduler._turboquant_kv_bits = 4.0
+        assert scheduler.refresh_ssd_layer_signature() == [
+            "ArraysCache",
+            "TurboQuantKVCache",
+        ]
+    prompt = [5 + i % 9 for i in range(30)]
+    scheduler.add_request(
+        Request(
+            request_id="external",
+            prompt=list(prompt),
+            sampling_params=SamplingParams(max_tokens=8, temperature=0),
+        )
+    )
+    check_aborts = scheduler._check_pending_aborts_for_uids
+    chunks = []
+
+    def cancel_after_two_chunks(uids):
+        chunks.append(len(uids))
+        if len(chunks) == 2:
+            scheduler.abort_request("external", keep_cache=True)
+        return check_aborts(uids)
+
+    scheduler._check_pending_aborts_for_uids = cancel_after_two_chunks
+    try:
+        for _ in range(10):
+            scheduler.step()
+            if "external" not in scheduler.requests:
+                break
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        assert len(chunks) == 2
+        assert not scheduler.requests
+
+        table, _ = prefix.fetch_cache("probe-external", prompt)
+        assert table is not None and table.num_tokens >= 4
+        prefix.release_cache("probe-external")
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt, table.num_tokens
+        )
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
+    mock_tokenizer, tmp_path, monkeypatch, bypass
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
+    release = threading.Event()
+    warm_files = PagedSSDCacheManager.warm_files
+
+    def held_warm_files(files, stop, skip_superseded_rotating):
+        assert release.wait(30)
+        return warm_files(files, stop, skip_superseded_rotating)
+
+    monkeypatch.setattr(
+        PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
+    )
+    document = list(range(3, 16))
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        cached = Request(
+            request_id="cached",
+            prompt=document[:12] + [30, 31],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        other = Request(
+            request_id="other",
+            prompt=cached.prompt if bypass else [40, 41, 42, 43, 44],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+            bypass_prefix_cache=bypass,
+        )
+        scheduler.add_request(cached)
+        scheduler.add_request(other)
+        for _ in range(50):
+            scheduler.step()
+            if other.is_finished():
+                break
+        assert other.num_output_tokens == 2
+        assert other.cached_tokens == 0
+        assert [request.request_id for request in scheduler.waiting] == ["cached"]
+
+        release.set()
+        scheduler._ssd_prefetches["cached"].future.result(timeout=30)
+        for _ in range(50):
+            scheduler.step()
+            if cached.is_finished():
+                break
+        assert cached.cached_tokens == 12
+        assert cached.num_output_tokens == 2
+    finally:
+        release.set()
+        scheduler.shutdown()
+
+
+def test_waiter_restores_prefix_published_by_live_prefill(mock_tokenizer, tmp_path):
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    prompt = list(range(3, 13))
+    producer, waiter = (
+        Request(
+            request_id=rid,
+            prompt=list(prompt),
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        for rid in ("producer", "waiter")
+    )
+    try:
+        scheduler.add_request(producer)
+        scheduler.add_request(waiter)
+        producer.generation_prompt_start = 8
+        producer.system_prefix_end = 6
+        for _ in range(50):
+            scheduler.step()
+            if waiter.request_id in scheduler._prefix_cache_prepared:
+                break
+        assert waiter.cached_tokens == 8
+        assert producer.request_id in scheduler.running
+        _assert_restored_matches_cold(model, scheduler, prefix, prompt, 8)
+
+        for _ in range(50):
+            scheduler.step()
+            if not scheduler.requests:
+                break
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt[:6] + [30, 31, 29], 6
+        )
+    finally:
+        scheduler.shutdown()
+
+
+def _admit_live_prefix_request(scheduler, rid, tokens, **options):
+    request = Request(
+        request_id=rid,
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+        **options,
+    )
+    scheduler.add_request(request)
+    scheduler._schedule_waiting()
+    return request.cached_tokens
+
+
+def test_live_prefix_extends_after_partial_store(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    scheduler.config.chunked_prefill = False
+    pool = scheduler.paged_cache_manager
+    prompt = list(range(3, 13))
+    try:
+        _admit_live_prefix_request(scheduler, "producer", prompt)
+        held = pool.get_new_blocks(pool.free_blocks - 1)
+        first = _admit_live_prefix_request(
+            scheduler, "first", prompt, skip_cache_store=True
+        )
+        assert first == 4
+        for block in held:
+            pool.free_block(block.block_id)
+        assert _admit_live_prefix_request(scheduler, "second", prompt) == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_ready_prefix_used_during_turboquant_prefill(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    apply_turboquant_attention_patch()
+    scheduler._turboquant_kv_bits = 4.0
+    scheduler.refresh_ssd_layer_signature()
+    common = list(range(3, 15))
+    try:
+        _admit_live_prefix_request(scheduler, "long", common + [5] * 56)
+        _admit_live_prefix_request(scheduler, "ready", common[:8] + [22])
+        scheduler._advance_chunked_prefills([], [])
+        assert _admit_live_prefix_request(scheduler, "waiter", common + [25]) == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
+    request = Request(
+        request_id="no-store",
+        prompt=list(range(3, 10)),
+        sampling_params=SamplingParams(max_tokens=3, temperature=0),
+        skip_cache_store=True,
+    )
+    try:
+        scheduler.add_request(request)
+        for _ in range(50):
+            scheduler.step()
+            if request.request_id not in scheduler.requests:
+                break
+        assert request.num_output_tokens == 3
+        assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
     finally:
         scheduler.shutdown()

@@ -13,26 +13,30 @@ data path used after initialization.
 from __future__ import annotations
 
 import os
+import selectors
 import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
+
+from .coordinator_route import coordinator_addresses, listen_addresses
 
 _RANK_BYTES = struct.Struct("!I")
 _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS = 20.0
 _DEFAULT_CONNECT_RETRY_SECONDS = 0.05
 _MAX_METADATA_BYTES = 8 * 1024 * 1024
+_SYSTEM_PYTHON = "/usr/bin/python3"
 
 # The serving interpreter can be denied macOS Local Network access even when
 # Apple's system Python is allowed to use the same direct Thunderbolt IP.  This
 # tiny, standard-library-only helper owns only the one-time JACCL metadata
 # socket.  The parent still owns every RDMA queue pair and collective.
 _SIDECAR_PROGRAM = r"""
-import socket, struct, sys, time
+import select, socket, struct, sys, time
 
 RANK = struct.Struct("!I")
 
@@ -76,25 +80,37 @@ def connect(host, port, timeout):
             time.sleep(0.05)
     raise RuntimeError("side-channel could not reach coordinator: %s" % error)
 
-def bootstrap(host, port, rank, size, timeout):
+def accept(listeners, timeout):
+    for listener in select.select(listeners, [], [], timeout)[0]:
+        try:
+            return listener.accept()[0]
+        except BlockingIOError:
+            pass
+    return None
+
+def bootstrap(hosts, port, rank, size, timeout):
     if rank:
-        peer = connect(host, port, timeout)
+        peer = connect(hosts[0], port, timeout)
         peer.sendall(RANK.pack(rank))
         return peer
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listeners = []
     try:
-        listener.bind((host, port))
-        listener.listen(size)
-        listener.settimeout(timeout)
+        for host in hosts:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listeners.append(listener)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            listener.listen(size)
+            listener.setblocking(False)
         peers = [None] * size
         deadline = time.monotonic() + timeout
         while any(peer is None for peer in peers[1:]):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("side-channel timed out waiting for ranks")
-            listener.settimeout(remaining)
-            peer, _ = listener.accept()
+            peer = accept(listeners, remaining)
+            if peer is None:
+                continue
             try:
                 peer.settimeout(timeout)
                 peer_rank = RANK.unpack(sock_recv_exact(peer, RANK.size))[0]
@@ -106,13 +122,14 @@ def bootstrap(host, port, rank, size, timeout):
             peers[peer_rank] = peer
         return peers
     finally:
-        listener.close()
+        for listener in listeners:
+            listener.close()
 
 def main():
-    host, port, rank, size, timeout = (
-        sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5])
+    hosts, port, rank, size, timeout = (
+        sys.argv[1].split(","), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5])
     )
-    peers = bootstrap(host, port, rank, size, timeout)
+    peers = bootstrap(hosts, port, rank, size, timeout)
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     while True:
         header = recv_exact(source, RANK.size, allow_eof=True)
@@ -142,34 +159,6 @@ if __name__ == "__main__":
 """
 
 
-def _positive_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
-def _enabled() -> bool:
-    """Whether to replace JACCL's native metadata side channel.
-
-    This is default-on for oMLX JACCL jobs, with an escape hatch for precise
-    upstream comparison and incident recovery.
-    """
-
-    return os.environ.get(
-        "OMLX_JACCL_PYTHON_SIDE_CHANNEL", "1"
-    ).strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-
-
 def _coordinator_endpoint() -> tuple[str, int]:
     raw = os.environ.get("MLX_JACCL_COORDINATOR", "").strip()
     host, separator, port_text = raw.rpartition(":")
@@ -187,6 +176,26 @@ def _coordinator_endpoint() -> tuple[str, int]:
             "JACCL side channel currently requires an IPv4 coordinator"
         ) from exc
     return host, port
+
+
+def _coordinator_route(rank: int, size: int) -> tuple[tuple[str, ...], int]:
+    host, port = _coordinator_endpoint()
+    addresses = coordinator_addresses(size, host)
+    if rank == 0:
+        return listen_addresses(addresses), port
+    return (addresses[rank],), port
+
+
+def _accept(listeners: Sequence[socket.socket], timeout: float) -> socket.socket | None:
+    with selectors.DefaultSelector() as selector:
+        for listener in listeners:
+            selector.register(listener, selectors.EVENT_READ)
+        for key, _events in selector.select(timeout):
+            try:
+                return key.fileobj.accept()[0]
+            except BlockingIOError:
+                continue
+    return None
 
 
 def _recv_exact(sock: socket.socket, n_bytes: int) -> bytes:
@@ -225,11 +234,6 @@ def _send_all(sock: socket.socket, payload: bytes) -> None:
         view = view[written:]
 
 
-def _trace(message: str) -> None:
-    if os.environ.get("OMLX_JACCL_SIDE_CHANNEL_TRACE", "0") == "1":
-        print(f"OMLX_JACCL_SIDE_CHANNEL {message}", file=sys.stderr, flush=True)
-
-
 class _SocketAllGather:
     """One rank's persistent, serialized bootstrap TCP connection set."""
 
@@ -238,26 +242,25 @@ class _SocketAllGather:
             raise RuntimeError("JACCL side channel received invalid rank metadata")
         self.rank = rank
         self.size = size
-        self.timeout = _positive_float(
-            "OMLX_JACCL_SIDE_CHANNEL_TIMEOUT_SECONDS",
-            _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS,
-        )
+        self.timeout = _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS
         self._lock = threading.Lock()
         self._peers: list[socket.socket] | socket.socket
-        host, port = _coordinator_endpoint()
+        hosts, port = _coordinator_route(rank, size)
         if rank == 0:
-            self._peers = self._accept_peers(host, port)
+            self._peers = self._accept_peers(hosts, port)
         else:
-            self._peers = self._connect(host, port)
-        _trace(f"ready rank={rank} size={size} coordinator={host}:{port}")
+            self._peers = self._connect(hosts[0], port)
 
-    def _accept_peers(self, host: str, port: int) -> list[socket.socket]:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    def _accept_peers(self, hosts: Sequence[str], port: int) -> list[socket.socket]:
+        servers: list[socket.socket] = []
         try:
-            server.bind((host, port))
-            server.listen(self.size)
-            server.settimeout(self.timeout)
+            for host in hosts:
+                server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                servers.append(server)
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server.bind((host, port))
+                server.listen(self.size)
+                server.setblocking(False)
             peers: list[socket.socket | None] = [None] * self.size
             deadline = time.monotonic() + self.timeout
             while any(peer is None for peer in peers[1:]):
@@ -266,8 +269,9 @@ class _SocketAllGather:
                     raise RuntimeError(
                         "JACCL side channel timed out waiting for every rank"
                     )
-                server.settimeout(remaining)
-                peer, _address = server.accept()
+                peer = _accept(servers, remaining)
+                if peer is None:
+                    continue
                 try:
                     peer.settimeout(self.timeout)
                     peer_rank = _RANK_BYTES.unpack(_recv_exact(peer, _RANK_BYTES.size))[
@@ -288,7 +292,8 @@ class _SocketAllGather:
                     peer.close()
             raise
         finally:
-            server.close()
+            for server in servers:
+                server.close()
 
     def _connect(self, host: str, port: int) -> socket.socket:
         deadline = time.monotonic() + self.timeout
@@ -329,29 +334,17 @@ class _SocketAllGather:
 def _sidecar_python() -> str | None:
     """Return Apple's system Python when it is usable as a network carrier."""
 
-    candidate = Path(
-        os.environ.get("OMLX_JACCL_SIDE_CHANNEL_PYTHON", "/usr/bin/python3")
-    )
+    candidate = Path(_SYSTEM_PYTHON)
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return str(candidate)
     return None
 
 
 def _side_channel_transport() -> str:
-    value = os.environ.get("OMLX_JACCL_SIDE_CHANNEL_TRANSPORT", "auto").strip()
-    selected = value.lower() or "auto"
-    if selected not in {"auto", "direct", "sidecar"}:
-        raise RuntimeError(
-            "OMLX_JACCL_SIDE_CHANNEL_TRANSPORT must be auto, direct, or sidecar"
-        )
-    if selected == "auto":
-        # The helper is off the hot path and prevents a macOS Local Network
-        # entitlement mismatch from making an otherwise verified TB fabric
-        # unusable. Non-macOS hosts retain the direct standard-library path.
-        return "sidecar" if sys.platform == "darwin" and _sidecar_python() else "direct"
-    if selected == "sidecar" and _sidecar_python() is None:
-        raise RuntimeError("JACCL side-channel helper Python is unavailable")
-    return selected
+    # The helper is off the hot path and prevents a macOS Local Network
+    # entitlement mismatch from making an otherwise verified TB fabric
+    # unusable. Non-macOS hosts retain the direct standard-library path.
+    return "sidecar" if sys.platform == "darwin" and _sidecar_python() else "direct"
 
 
 class _SidecarAllGather:
@@ -360,13 +353,10 @@ class _SidecarAllGather:
     def __init__(self, rank: int, size: int) -> None:
         if not 0 <= rank < size or size < 2:
             raise RuntimeError("JACCL side channel received invalid rank metadata")
-        host, port = _coordinator_endpoint()
+        hosts, port = _coordinator_route(rank, size)
         self.rank = rank
         self.size = size
-        self.timeout = _positive_float(
-            "OMLX_JACCL_SIDE_CHANNEL_TIMEOUT_SECONDS",
-            _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS,
-        )
+        self.timeout = _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS
         self._lock = threading.Lock()
         executable = _sidecar_python()
         if executable is None:  # defensive: transport selection already checks
@@ -380,7 +370,7 @@ class _SidecarAllGather:
                 "-u",
                 "-c",
                 _SIDECAR_PROGRAM,
-                host,
+                ",".join(hosts),
                 str(port),
                 str(rank),
                 str(size),
@@ -391,7 +381,6 @@ class _SidecarAllGather:
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-        _trace(f"sidecar started rank={rank} size={size} coordinator={host}:{port}")
 
     def _failure(self) -> RuntimeError:
         status = self._process.poll()
@@ -458,7 +447,7 @@ def init_cluster_group(
 ) -> object:
     """Initialize a distributed group with the resilient JACCL bootstrap.
 
-    Ring/NCCL execution remains byte-for-byte on MLX's normal path.  For a
+    Ring execution remains byte-for-byte on MLX's normal path.  For a
     JACCL worker, only connection metadata travels through this small TCP
     control channel; collectives immediately thereafter remain RDMA/JACCL.
     """
@@ -467,14 +456,12 @@ def init_cluster_group(
     selected = backend
     if selected is None and os.environ.get("MLX_JACCL_COORDINATOR"):
         selected = "jaccl"
-    if selected == "jaccl" and _enabled():
-        if _mlx_supports_all_gather_factory(distributed):
-            return distributed.init(
-                backend="jaccl",
-                strict=strict,
-                all_gather_factory=jaccl_all_gather_factory,
-            )
-        _trace("native MLX has no all_gather_factory; using its default bootstrap")
+    if selected == "jaccl" and _mlx_supports_all_gather_factory(distributed):
+        return distributed.init(
+            backend="jaccl",
+            strict=strict,
+            all_gather_factory=jaccl_all_gather_factory,
+        )
     if selected is None:
         return distributed.init(strict=strict)
     return distributed.init(backend=selected, strict=strict)

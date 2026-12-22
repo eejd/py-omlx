@@ -20,10 +20,12 @@ from typing import Any, Protocol
 
 from mlx_lm import tokenizer_utils
 
+from ..patches.hy_v4.tool_parser import is_hy_v4_template
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
     is_gemma4_model,
     is_harmony_model,
+    is_mimo_tool_template,
 )
 from .harmony import HarmonyStreamingParser, parse_tool_calls_from_tokens
 
@@ -59,6 +61,7 @@ class OutputParserFinalizeResult:
     output_text_prefix: str = ""
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
+    tool_call_failed: bool = False
 
 
 class OutputParserSession(Protocol):
@@ -184,7 +187,7 @@ _MINIMAX_TOOL_CALL_START = "]<]minimax[>[<tool_call>"
 _MINIMAX_TOOL_CALL_END = "]<]minimax[>[</tool_call>"
 _DEEPSEEK_V4_TOOL_CALL_START = "<｜DSML｜tool_calls>"
 _DEEPSEEK_V4_TOOL_CALL_END = "</｜DSML｜tool_calls>"
-_BAILING_HYBRID_MODEL_TYPE = "bailing_hybrid"
+_BAILING_MODEL_TYPES = frozenset({"bailing_hybrid", "bailing_moe_v3_vl"})
 _BAILING_ROLE_MARKERS = ("<role>", "</role>")
 
 
@@ -349,6 +352,23 @@ class BailingHybridOutputParserSession:
         )
 
 
+def correct_tool_parser_type(parser_type: str | None, template: Any) -> str | None:
+    """Return the parser for templates that MLX template matching misreads.
+
+    MiMo renders the qwen3_coder grammar with no newline after ``<tool_call>``
+    (#4933). MLX-LM and MLX-VLM match only the newline form, so they select
+    json_tools and every call fails the native parser.
+
+    Hy4 builds its ``:opensource`` tool tokens with ``str.format``, so the
+    generic matchers see no known marker (or GLM-4.7's ``<arg_key``).
+    """
+    if parser_type == "json_tools" and is_mimo_tool_template(template):
+        return "qwen3_coder"
+    if is_hy_v4_template(template):
+        return "hy_v4"
+    return parser_type
+
+
 def repair_tool_parser(tokenizer: Any) -> str | None:
     """Replace a ``json_tools`` label that the chat template contradicts.
 
@@ -367,8 +387,11 @@ def repair_tool_parser(tokenizer: Any) -> str | None:
         return None
     # Resolve at call time because patches (hy_v3) rebind this function.
     # An empty vocab keeps the choice based on the template only.
-    inferred = tokenizer_utils._infer_tool_parser(
-        SimpleNamespace(chat_template=template, get_vocab=dict)
+    inferred = correct_tool_parser_type(
+        tokenizer_utils._infer_tool_parser(
+            SimpleNamespace(chat_template=template, get_vocab=dict)
+        ),
+        template,
     )
     if inferred in (None, "json_tools"):
         return None
@@ -412,6 +435,7 @@ def install_minimax_m3_tokenizer_protocol(
 
     from ..patches.mlx_vlm_minimax_m3_compat import (
         apply_mlx_vlm_minimax_m3_compat_patch,
+        minimax_thinking_mode_template,
     )
 
     apply_mlx_vlm_minimax_m3_compat_patch()
@@ -466,6 +490,11 @@ def install_minimax_m3_tokenizer_protocol(
     for name in ("has_tool_calling", "has_thinking"):
         with suppress(AttributeError, TypeError):
             setattr(tokenizer, name, True)
+    # mlx_lm's TokenizerWrapper forwards this to the tokenizer it renders with.
+    with suppress(AttributeError, TypeError):
+        tokenizer.chat_template = minimax_thinking_mode_template(
+            getattr(tokenizer, "chat_template", None)
+        )
     return True
 
 
@@ -785,17 +814,19 @@ class MiniMaxM3OutputParserSession:
                     if isinstance(call, dict) and call.get("name")
                 ]
             except Exception as e:  # noqa: BLE001
-                logger.debug("MiniMax M3 tool-call parse failed: %s", e)
+                logger.warning("MiniMax M3 tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
             stream_text=stream_text,
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _MINIMAX_TOOL_CALL_START in self._raw_text,
         )
 
 
-_INKLING_MODEL_TYPES = {"inkling", "inkling_mm_model"}
+_INKLING_MODEL_TYPES = {"inkling", "inkling_mm_model", "inkling2", "inkling2_loop"}
 _INKLING_MESSAGE_MODEL = "<|message_model|>"
 _INKLING_CONTENT_THINKING = "<|content_thinking|>"
 _INKLING_CONTENT_TEXT = "<|content_text|>"
@@ -828,11 +859,12 @@ def _is_muse_glimmer_model(
     model_name: str,
     model_config: dict[str, Any] | None = None,
 ) -> bool:
+    # Muse Spark speaks the same channel protocol as Muse Glimmer.
     model_type = model_config.get("model_type") if model_config else None
-    if model_type == "muse_glimmer":
+    if model_type in ("muse_glimmer", "muse_spark"):
         return True
     lowered = model_name.lower()
-    return "muse" in lowered and "glimmer" in lowered
+    return "muse" in lowered and ("glimmer" in lowered or "spark" in lowered)
 
 
 def _append_missing_json_object_closers(payload: str) -> str | None:
@@ -1122,6 +1154,8 @@ class InklingOutputParserSession:
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _INKLING_CONTENT_TOOL_JSON in self._raw_text,
         )
 
 
@@ -1343,6 +1377,63 @@ def _k2_horizon_marker_ids(tokenizer: Any) -> dict[str, int]:
     return marker_ids
 
 
+_ERNIE55_THINK_START = "<ernie:think>"
+_ERNIE55_THINK_END = "</ernie:think>"
+_MISTRAL5_THINK_START = "[THINK]"
+_MISTRAL5_THINK_END = "[/THINK]"
+
+
+class Ernie55OutputParserSession:
+    """Normalize token-based think markers; leave tool parsing to the shared API path."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        *,
+        open_marker: str = _ERNIE55_THINK_START,
+        close_marker: str = _ERNIE55_THINK_END,
+    ):
+        self._tokenizer = tokenizer
+        self._open_id = _token_id_for_text(tokenizer, open_marker)
+        self._close_id = _token_id_for_text(tokenizer, close_marker)
+        self._in_reasoning = False
+        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
+        if self._detokenizer is not None:
+            self._detokenizer.reset()
+
+    def notify_prefilled_thought(self) -> None:
+        self._in_reasoning = True
+
+    def _flush(self) -> str:
+        if self._detokenizer is None:
+            return ""
+        self._detokenizer.finalize()
+        text = self._detokenizer.last_segment
+        self._detokenizer.reset()
+        return text
+
+    def _emit(self, text: str) -> OutputParserTokenResult:
+        return OutputParserTokenResult(
+            stream_text=text, visible_text=text, record_token=True
+        )
+
+    def process_token(self, token_id: int) -> OutputParserTokenResult:
+        if token_id in (self._open_id, self._close_id):
+            opens = token_id == self._open_id
+            if opens == self._in_reasoning:
+                return OutputParserTokenResult(record_token=True)
+            self._in_reasoning = opens
+            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
+        return self._emit(
+            _decode_output_token(self._tokenizer, self._detokenizer, token_id)
+        )
+
+    def finalize(self) -> OutputParserFinalizeResult:
+        text = self._flush()
+        return OutputParserFinalizeResult(stream_text=text, visible_text=text)
+
+
 def detect_output_parser(
     model_name: str,
     tokenizer: Any,
@@ -1360,7 +1451,7 @@ def detect_output_parser(
     session_model_path = model_path or model_name
 
     model_type = model_config.get("model_type") if model_config else None
-    if model_type == _BAILING_HYBRID_MODEL_TYPE:
+    if model_type in _BAILING_MODEL_TYPES:
         marker_token_ids = {
             token_id
             for marker in _BAILING_ROLE_MARKERS
@@ -1385,7 +1476,7 @@ def detect_output_parser(
                     )
                 ),
                 thinking_start_text="<think>",
-                thinking_start_output_text="<think>\n",
+                thinking_start_output_text="<think>",
                 protocol_marker_texts=_BAILING_ROLE_MARKERS,
             )
 
@@ -1399,10 +1490,35 @@ def detect_output_parser(
                 model_path=session_model_path,
             ),
             thinking_start_text=_K2_THINK_MARKERS[0][0],
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_K2_THINK_MARKERS[0][1],
             thinking_marker_pairs=_K2_THINK_MARKERS,
             protocol_marker_texts=_K2_MARKERS,
+        )
+
+    if model_type == "ernie5_5_moe":
+        return OutputParserFactory(
+            kind="ernie5_5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer, model_path=session_model_path
+            ),
+            thinking_start_text=_ERNIE55_THINK_START,
+            thinking_start_output_text="<think>",
+            thinking_end_text=_ERNIE55_THINK_END,
+        )
+
+    if model_type == "mistral_large5":
+        return OutputParserFactory(
+            kind="mistral_large5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer,
+                model_path=session_model_path,
+                open_marker=_MISTRAL5_THINK_START,
+                close_marker=_MISTRAL5_THINK_END,
+            ),
+            thinking_start_text=_MISTRAL5_THINK_START,
+            thinking_start_output_text="<think>",
+            thinking_end_text=_MISTRAL5_THINK_END,
         )
 
     if is_harmony_model(model_name, model_config):
@@ -1414,6 +1530,7 @@ def detect_output_parser(
                 model_path=session_model_path,
             ),
             stop_token_ids=temp_parser.get_stop_token_ids(),
+            thinking_start_text="<|channel|>analysis<|message|>",
             thinking_end_text="<|end|>",
             thinking_end_trailing_text="<|start|>assistant<|channel|>final<|message|>",
         )
@@ -1436,7 +1553,7 @@ def detect_output_parser(
             ),
             stop_token_ids=set(),
             thinking_start_text="<|channel>thought",
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text="<channel|>",
             protocol_marker_texts=(
                 _OPEN_MARKER_BARE,
@@ -1506,7 +1623,7 @@ def detect_output_parser(
             ),
             stop_token_ids=inkling_stop_ids,
             thinking_start_text=_INKLING_CONTENT_THINKING,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_INKLING_END_MESSAGE,
             thinking_end_trailing_text=(
                 _INKLING_MESSAGE_MODEL + _INKLING_CONTENT_TEXT
@@ -1545,7 +1662,7 @@ def detect_output_parser(
                 )
             ),
             stop_token_ids=muse_stop_ids,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             # A forced thinking close ends the reasoning message and opens
             # the visible-answer message.
             thinking_end_text=_MUSE_EOM,
@@ -1569,7 +1686,7 @@ def detect_output_parser(
             ),
             stop_token_ids=minimax_stop_ids,
             thinking_start_text=_MINIMAX_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_MINIMAX_THINK_END,
             protocol_marker_texts=(
                 _MINIMAX_THINK_START,

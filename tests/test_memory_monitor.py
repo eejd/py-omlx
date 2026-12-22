@@ -4,8 +4,11 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import mlx.core as mx
 import pytest
 
+from omlx import memory_monitor
+from omlx.exceptions import PrefillMemoryExceededError
 from omlx.memory_monitor import (
     _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
     _SDPA_FULL_SUPPORTED_HEAD_DIMS,
@@ -13,7 +16,11 @@ from omlx.memory_monitor import (
     _SDPA_VECTOR_SUPPORTED_HEAD_DIMS,
     MemoryInfo,
     MemoryMonitor,
+    make_prefill_memory_profile,
+    raise_if_prefill_exceeds,
+    set_model_info_from_model,
 )
+from omlx.patches.ernie5_5.config import ModelConfig as Ernie55Config
 from omlx.utils.hardware import format_bytes
 
 
@@ -338,6 +345,34 @@ class TestEstimatePrefillPeakBytes:
         scores = n_q * query_tokens * kv_len * _SDPA_FALLBACK_SCORE_DTYPE_SIZE
         output = n_q * query_tokens * head_dim * 4
         return scores + output
+
+    def test_prefill_scratch_reserve_reaches_chunk_and_peak_estimates(self):
+        monitor = self._make_monitor()
+        cached = 32768
+        rows = (511, 512, 4096)
+        chunks = [monitor.estimate_chunk_transient_bytes(n, cached + n) for n in rows]
+        peaks = [
+            monitor.estimate_prefill_peak_bytes(n, 4096, cached_tokens=cached)
+            for n in rows
+        ]
+        reserve = 225 * 1024**2
+        monitor.set_model_info(
+            num_layers=62,
+            num_kv_heads=4,
+            head_dim=128,
+            num_attention_heads=32,
+            prefill_scratch_bytes=reserve,
+            prefill_scratch_min_tokens=512,
+        )
+        for n, chunk, peak in zip(rows, chunks, peaks):
+            expected = 0 if n == 511 else reserve
+            assert monitor.estimate_chunk_transient_bytes(n, cached + n) == (
+                chunk + expected
+            )
+            assert (
+                monitor.estimate_prefill_peak_bytes(n, 4096, cached_tokens=cached)
+                == peak + expected
+            )
 
     def test_returns_zero_when_model_info_missing(self):
         m = MemoryMonitor(max_kv_cache_memory=10 * 1024**3)
@@ -761,8 +796,8 @@ class TestEstimateResidentKvBytes:
 
 
 class TestSetModelInfoFromModelRotating:
-    """DFlash mirror: set_model_info_from_model classifies via the shared
-    helper so rotating specs reach the monitor."""
+    """set_model_info_from_model classifies via the shared helper so rotating
+    specs reach the monitor."""
 
     def _fake_model(self, cache_list, num_layers=30):
         class _Cfg:
@@ -805,6 +840,47 @@ class TestSetModelInfoFromModelRotating:
         assert monitor._num_kv_cache_layers == 0
         assert monitor._rotating_layer_specs == ((30, 512),)
         assert monitor.estimate_prompt_kv_bytes(100_000) == 0
+
+
+class TestRaiseIfPrefillExceeds:
+    """The shared prefill preflight that engines without a scheduler call."""
+
+    def _monitor(self):
+        class _Cfg:
+            num_hidden_layers = 32
+            num_key_value_heads = 8
+            num_attention_heads = 32
+            head_dim = 192
+
+        monitor = MemoryMonitor(max_kv_cache_memory=None, eviction_enabled=False)
+        set_model_info_from_model(monitor, SimpleNamespace(config=_Cfg()))
+        return monitor
+
+    def test_noop_when_fully_cached(self):
+        raise_if_prefill_exceeds(
+            self._monitor(),
+            prefill_memory_guard=True,
+            hard_limit_bytes=1,
+            current_usage_bytes=0,
+            prefill_step_size=2048,
+            num_prompt_tokens=1000,
+            cached_tokens=1000,
+        )
+
+    def test_uses_caller_supplied_usage_without_mlx_probe(self, monkeypatch):
+        def probe():
+            raise AssertionError("preflight must not read MLX directly")
+
+        monkeypatch.setattr(mx, "get_active_memory", probe)
+        with pytest.raises(PrefillMemoryExceededError):
+            raise_if_prefill_exceeds(
+                self._monitor(),
+                prefill_memory_guard=True,
+                hard_limit_bytes=1,
+                current_usage_bytes=0,
+                prefill_step_size=2048,
+                num_prompt_tokens=65536,
+            )
 
 
 class TestDeepSeekV4PrefillMemoryProfile:
@@ -859,15 +935,12 @@ class TestDeepSeekV4PrefillMemoryProfile:
     def _set_wsdpa_route(
         monkeypatch,
         *,
-        enabled: bool = True,
         broken: bool = False,
         dense: bool = True,
         topk: bool = True,
     ):
         from omlx.patches.deepseek_v4 import wsdpa_attention as wsdpa
 
-        monkeypatch.setattr(wsdpa, "_ENABLED", enabled)
-        monkeypatch.setattr(wsdpa, "_TOPK_ENABLED", True)
         monkeypatch.setattr(wsdpa, "_broken", broken)
         monkeypatch.setattr(wsdpa, "_ready", dense)
         monkeypatch.setattr(wsdpa, "_topk_ready", topk)
@@ -906,12 +979,10 @@ class TestDeepSeekV4PrefillMemoryProfile:
         assert active == self._wsdpa_bytes(query_tokens, local_tokens)
         assert active < fallback
 
-        for enabled, broken in ((False, False), (True, True)):
-            self._set_wsdpa_route(monkeypatch, enabled=enabled, broken=broken)
-            assert (
-                supported.estimate_chunk_transient_bytes(query_tokens, kv_len)
-                == fallback
-            )
+        self._set_wsdpa_route(monkeypatch, broken=True)
+        assert (
+            supported.estimate_chunk_transient_bytes(query_tokens, kv_len) == fallback
+        )
 
         self._set_wsdpa_route(monkeypatch)
         unsupported = self._monitor(ratios=[0], wsdpa_dtype_supported=False)
@@ -1088,6 +1159,42 @@ class TestDeepSeekV4PrefillMemoryProfile:
         config = self._config()
         config.model_type = "llama"
         assert make_prefill_memory_profile(config, compute_dtype_size=2) is None
+
+
+def test_ernie55_profile_prices_pooled_and_latent_caches(monkeypatch):
+    profile = make_prefill_memory_profile(Ernie55Config(), compute_dtype_size=2)
+    tokens = 1 << 20
+    assert profile.estimate_resident_kv_bytes(tokens, chunk_tokens=2048) == (
+        37 * (tokens // 128 + 128 + 2047) * 1024 + 8448 * tokens
+    )
+    routes = (
+        "ernie55_sparse_prefill_available",
+        "wsdpa_prefill_route_active",
+        "nax_sparse_attention_ready",
+    )
+    for route in routes:
+        monkeypatch.setattr(memory_monitor, route, lambda: True)
+    sparse = [
+        profile.estimate_prefill_transient_bytes(2048, kv) for kv in (8192, tokens)
+    ]
+    assert sparse[0] < 1 << 30 and sparse[1] - sparse[0] < 2 << 30
+    monkeypatch.setattr(memory_monitor, "wsdpa_prefill_route_active", lambda: False)
+    assert profile.estimate_prefill_transient_bytes(2048, tokens) == sparse[1]
+    for route in routes:
+        monkeypatch.setattr(memory_monitor, route, lambda: False)
+    assert profile.estimate_prefill_transient_bytes(2048, 2048) == (
+        2048 * 64 * 448 * 2 + 256 * 2048 * 2048
+    )
+    assert profile.estimate_prefill_transient_bytes(2048, 8192) == (
+        8192 * 64 * 448 * 2 + 384 * 2048 * 8192
+    )
+    mla_only = make_prefill_memory_profile(
+        Ernie55Config(num_hidden_layers=1, compress_ratios=[-2]),
+        compute_dtype_size=2,
+    )
+    assert mla_only.estimate_prefill_transient_bytes(2048, 2048) == (
+        2048 * 64 * 448 * 2 + 256 * 2048 * 2048
+    )
 
 
 class TestQwen4ExpPrefillMemoryProfile:

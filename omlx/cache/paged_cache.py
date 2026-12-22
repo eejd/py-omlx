@@ -77,7 +77,7 @@ def resolve_block_extra_keys(
 
 
 # Tail index bounds. Entries are advisory and verified on every lookup.
-_TAIL_INDEX_PER_PARENT = 8
+_TAIL_INDEX_PER_PARENT = 32
 _TAIL_INDEX_MAX_PARENTS = 4096
 
 
@@ -579,6 +579,8 @@ class PagedCacheManager(CacheManager):
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
         self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
+        # Tails shared across conversations, capped apart from ordinary tails.
+        self._shared_tails: set[BlockHash] = set()
 
         logger.info(
             f"PagedCacheManager initialized: block_size={block_size}, "
@@ -783,6 +785,11 @@ class PagedCacheManager(CacheManager):
                     self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
                     self._notify_hash_dropped(block.block_hash)
 
+                # Free-queue blocks carry no hash or token count.
+                block.reset_hash()
+                self.stats.total_tokens_cached -= block.token_count
+                block.token_count = 0
+
                 # Remove from allocated
                 del self.allocated_blocks[block_id]
 
@@ -791,45 +798,10 @@ class PagedCacheManager(CacheManager):
 
                 self.stats.allocated_blocks -= 1
                 self.stats.free_blocks += 1
-                self.stats.total_tokens_cached -= block.token_count
 
                 return True
 
             return False
-
-    def free_blocks(self, blocks: Iterable[CacheBlock]) -> None:
-        """
-        Free multiple blocks (vLLM style).
-
-        Blocks with ref_count=0 are added to the free queue.
-
-        Args:
-            blocks: Blocks to free (in eviction order)
-        """
-        with self._lock:
-            blocks_list = list(blocks)
-            to_free = []
-
-            for block in blocks_list:
-                if block.is_null:
-                    continue
-
-                block.ref_count -= 1
-
-                if block.ref_count <= 0:
-                    # Remove from hash cache
-                    if block.block_hash is not None:
-                        self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
-                        self._notify_hash_dropped(block.block_hash)
-
-                    del self.allocated_blocks[block.block_id]
-                    to_free.append(block)
-                    self.stats.allocated_blocks -= 1
-                    self.stats.free_blocks += 1
-                    self.stats.total_tokens_cached -= block.token_count
-
-            # Add to free queue (back = MRU, evicted last)
-            self.free_block_queue.append_n(to_free)
 
     def touch(self, blocks: Iterable[CacheBlock]) -> None:
         """
@@ -1180,8 +1152,13 @@ class PagedCacheManager(CacheManager):
         parent_hash: Optional[BlockHash],
         tail_hash: BlockHash,
         token_count: int,
+        shared: bool = False,
     ) -> None:
-        """Index a tail block under its chain parent for later lookup."""
+        """Index a tail block under its chain parent for later lookup.
+
+        Shared tails have their own cap of half the slots, so one-off tails
+        neither evict them nor lose room to them.
+        """
         if token_count <= 0:
             return
         with self._lock:
@@ -1190,11 +1167,25 @@ class PagedCacheManager(CacheManager):
                 and len(self._tail_index) >= _TAIL_INDEX_MAX_PARENTS
             ):
                 self._tail_index.clear()
+                self._shared_tails.clear()
             tails = self._tail_index.setdefault(parent_hash, OrderedDict())
             tails.pop(tail_hash, None)
             tails[tail_hash] = token_count
+            if shared:
+                self._shared_tails.add(tail_hash)
             while len(tails) > _TAIL_INDEX_PER_PARENT:
-                tails.popitem(last=False)
+                shared = [h for h in tails if h in self._shared_tails]
+                if len(tails) - len(shared) > _TAIL_INDEX_PER_PARENT:
+                    victim = next(h for h in tails if h not in self._shared_tails)
+                elif len(shared) > _TAIL_INDEX_PER_PARENT // 2:
+                    victim = shared[0]
+                else:
+                    break
+                del tails[victim]
+                self._shared_tails.discard(victim)
+
+    def is_shared_tail(self, block_hash: Any) -> bool:
+        return block_hash in self._shared_tails
 
     def seed_tail_blocks(
         self, entries: Iterable[Tuple[Optional[BlockHash], BlockHash, int]]
@@ -1245,6 +1236,7 @@ class PagedCacheManager(CacheManager):
                 ssd = self._paged_ssd_cache_manager
                 if ssd is None or not ssd.has_block(tail_hash):
                     tails.pop(tail_hash, None)
+                    self._shared_tails.discard(tail_hash)
                     if not tails:
                         self._tail_index.pop(parent_hash, None)
                     continue
@@ -1281,6 +1273,11 @@ class PagedCacheManager(CacheManager):
             if request_id not in self.request_tables:
                 self.request_tables[request_id] = BlockTable(request_id=request_id)
             return self.request_tables[request_id]
+
+    def detach_block_table(self, request_id: str) -> Optional[BlockTable]:
+        """Remove a request's block table without freeing its blocks."""
+        with self._lock:
+            return self.request_tables.pop(request_id, None)
 
     def delete_block_table(self, request_id: str) -> None:
         """Delete block table and free associated blocks."""
@@ -1507,6 +1504,7 @@ class PagedCacheManager(CacheManager):
 
             self.cached_block_hash_to_block.clear()
             self._tail_index.clear()
+            self._shared_tails.clear()
             if self.on_hash_map_cleared is not None:
                 self.on_hash_map_cleared()
             self.request_tables.clear()
@@ -1605,7 +1603,7 @@ class PagedCacheManager(CacheManager):
                 return False
 
             if block.is_null:
-                logger.warning(f"Cannot mark null block")
+                logger.warning("Cannot mark null block")
                 return False
 
             # In paged SSD-only mode, data is already on paged SSD
@@ -1648,7 +1646,7 @@ class PagedCacheManager(CacheManager):
                 return False
 
             if block.is_null:
-                logger.warning(f"Cannot evict null block")
+                logger.warning("Cannot evict null block")
                 return False
 
             # Remove from hash cache
@@ -1665,8 +1663,16 @@ class PagedCacheManager(CacheManager):
                 del self.allocated_blocks[block_id]
                 self.stats.allocated_blocks -= 1
 
-            self.free_block_queue.append(block)
-            self.stats.free_blocks += 1
+            # Only return the block to the free queue if it is not already
+            # in it: get_evictable_blocks() walks the free queue itself, so
+            # most evictees are already linked. Re-appending would corrupt
+            # the chain (num_free_blocks over-counted, two popleft()s can
+            # return the same block, and the relink orphans the middle of
+            # the list). Membership test: append/popleft/remove keep
+            # next_free_block non-None iff linked.
+            if block.next_free_block is None:
+                self.free_block_queue.append(block)
+                self.stats.free_blocks += 1
             self.stats.evictions += 1
 
             logger.debug(f"Permanently evicted block {block_id}")

@@ -49,8 +49,10 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let network: NetworkDTO?
     let claudeCode: ClaudeCodeSettings?
     let integrations: IntegrationsSettings?
+    let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
+    let logging: LoggingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -66,6 +68,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let modelDirs: [String]?
         let modelDir: String?
         let modelFallback: Bool?
+        let singleModelMode: Bool?
     }
 
     struct SchedulerSettings: Codable, Equatable, Sendable {
@@ -75,11 +78,14 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         /// "context" (default) | "speed" — what the prefill memory guard
         /// optimizes under pressure.
         let prefillPriority: String?
+        /// "prefill" | "balanced" (default) | "decode": how prefill shares the GPU.
+        let concurrentPriority: String?
     }
 
     struct CacheSettings: Codable, Equatable, Sendable {
         let enabled: Bool
         let ssdCacheDir: String?
+        let ssdCacheUnavailable: Bool?
         let ssdCacheMaxSize: String?
         let hotCacheOnly: Bool?
         let hotCacheMaxSize: String?
@@ -104,8 +110,8 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
 
     struct AuthSettings: Codable, Equatable, Sendable {
         let apiKeySet: Bool
-        let apiKey: String?
         let skipApiKeyVerification: Bool?
+        let allowUnauthenticatedInference: Bool?
         let subKeys: [SubKeyDTO]?
     }
 
@@ -151,6 +157,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     struct HuggingFaceDTO: Codable, Equatable, Sendable {
         let endpoint: String
         let hfCacheEnabled: Bool?
+        let tokenSet: Bool?
     }
 
     /// Mirrors `omlx.settings.SamplingSettings`. The full server surface
@@ -171,6 +178,10 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let opusModel: String?
         let sonnetModel: String?
         let haikuModel: String?
+        /// Annotates the configured tier models with Anthropic family
+        /// metadata (anthropic_family_tier) for Claude Desktop. Optional so
+        /// older servers that omit the key still decode (nil = disabled).
+        let desktopEnabled: Bool?
     }
 
     struct IntegrationsSettings: Codable, Equatable, Sendable {
@@ -178,10 +189,96 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let opencodeModel: String?
         let openclawModel: String?
         let piModel: String?
+        let ompModel: String?
+        let vibeModel: String?
         let openclawToolsProfile: String?
         let hermesModel: String?
         let copilotModel: String?
         let dshModel: String?
+        let markitdownEnabled: Bool?
+        let markitdownExposeModel: Bool?
+        let markitdownMaxFileSizeMb: Int?
+        let markitdownMaxFilesPerRequest: Int?
+        let markitdownPdfProcessingEngine: String?
+        let webSearchProvider: String?
+        let webSearchBraveApiKey: String?
+        let webSearchSearxngUrl: String?
+        let webSearchDdgsBackends: String?
+        let webSearchMaxResults: Int?
+        let webSearchContentMode: String?
+        let webSearchContentTruncate: Bool?
+        let webSearchContentMaxChars: Int?
+        /// Splash launcher path; nil means the server detects it.
+        let splashPath: String?
+        let splashKvFormat: String?
+        let splashActivations: String?
+        let splashMaxMemoryGb: Double?
+        let splashSsdCacheGb: Double?
+        let splashSparseKvMemoryGb: Double?
+        let splashAnePrefill: Bool?
+        let splashMaxConcurrentRequests: Int?
+        let splashStrictThinking: Bool?
+        let transformersEngineEnabled: Bool?
+        let latestTransformersEnabled: Bool?
+    }
+
+    /// Read-only `external_engines` block: the launcher each external engine
+    /// would run on this Mac, and the models it serves now.
+    struct ExternalEnginesStatus: Codable, Equatable, Sendable {
+        let splash: SplashStatus?
+        let transformers: TransformersStatus?
+    }
+
+    struct TransformersStatus: Codable, Equatable, Sendable {
+        let torchVersion: String?
+        let restartRequired: Bool
+        let runtime: TorchRuntime
+        let latest: LatestTransformers
+
+        struct TorchRuntime: Codable, Equatable, Sendable {
+            let state: String
+            let version: String
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let sizeBytes: Int?
+            let error: String?
+            let active: Bool
+        }
+
+        struct LatestTransformers: Codable, Equatable, Sendable {
+            let state: String
+            let version: String?
+            let packages: [String]
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let error: String
+            let bundledVersion: String?
+            let activeVersion: String?
+            let failure: String
+            let restartRequired: Bool
+        }
+    }
+
+    struct LatestTransformersOnPyPI: Codable, Equatable, Sendable {
+        let version: String
+        let newer: Bool
+    }
+
+    struct SplashStatus: Codable, Equatable, Sendable {
+        let available: Bool
+        let path: String?
+        let autoDetected: Bool?
+        let version: String?
+        let label: String?
+        let reason: String?
+        let models: [SplashModel]?
+
+        struct SplashModel: Codable, Equatable, Sendable {
+            let id: String
+            let memoryBytes: Int?
+            let memoryBudgetBytes: Int?
+            let logPath: String?
+        }
     }
 
     /// Mirrors `omlx.settings.MCPSettings`. The server stores a single path to
@@ -197,6 +294,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     /// the existing usage.sqlite3 when it is turned off.
     struct UsageSettings: Codable, Equatable, Sendable {
         let usageHistory: Bool?
+    }
+
+    /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
+    /// `save_logs_to_disk` key; the server reads it at start.
+    struct LoggingSettings: Codable, Equatable, Sendable {
+        let saveToDisk: Bool?
     }
 
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
@@ -244,16 +347,52 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var claudeCodeOpusModel: String? = nil
     var claudeCodeSonnetModel: String? = nil
     var claudeCodeHaikuModel: String? = nil
+    /// This field (`claude_code_desktop_enabled` on the wire via
+    /// `convertToSnakeCase`): Claude Desktop tier-alias toggle.
+    var claudeCodeDesktopEnabled: Bool? = nil
 
     // Other integrations (PR 9)
     var integrationsCodexModel: String? = nil
     var integrationsOpencodeModel: String? = nil
     var integrationsOpenclawModel: String? = nil
     var integrationsPiModel: String? = nil
+    var integrationsOmpModel: String? = nil
+    var integrationsVibeModel: String? = nil
     var integrationsOpenclawToolsProfile: String? = nil
     var integrationsHermesModel: String? = nil
     var integrationsCopilotModel: String? = nil
     var integrationsDshModel: String? = nil
+
+    // MarkItDown document conversion.
+    var markitdownEnabled: Bool? = nil
+    var markitdownExposeModel: Bool? = nil
+    var markitdownMaxFileSizeMb: Int? = nil
+    var markitdownMaxFilesPerRequest: Int? = nil
+    var markitdownPdfProcessingEngine: String? = nil
+
+    // Shared web search settings.
+    var webSearchProvider: String? = nil
+    var webSearchBraveApiKey: String? = nil
+    var webSearchSearxngUrl: String? = nil
+    var webSearchDdgsBackends: String? = nil
+    var webSearchMaxResults: Int? = nil
+    var webSearchContentMode: String? = nil
+    var webSearchContentTruncate: Bool? = nil
+    var webSearchContentMaxChars: Int? = nil
+
+    // External engines: Splash. An empty path returns to automatic
+    // detection; `.null` sizes return to automatic sizing.
+    var splashPath: String? = nil
+    var splashKvFormat: String? = nil
+    var splashActivations: String? = nil
+    var splashMaxMemoryGb: PatchOptionalInt? = nil
+    var splashSsdCacheGb: PatchOptionalInt? = nil
+    var splashSparseKvMemoryGb: PatchOptionalInt? = nil
+    var splashAnePrefill: Bool? = nil
+    var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var splashStrictThinking: Bool? = nil
+    var transformersEngineEnabled: Bool? = nil
+    var latestTransformersEnabled: Bool? = nil
 
     /// Path to an MCP server config file. Empty string clears the field on
     /// the server (`global_settings.mcp.config_path = None`). Shared across
@@ -265,8 +404,12 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
 
+    /// Write server logs to disk. Takes effect after a server restart.
+    var saveLogsToDisk: Bool? = nil
+
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil
+    var allowUnauthenticatedInference: Bool? = nil
     /// Update the configured API key. Server applies and persists via
     /// /admin/api/global-settings (`api_key` field). Only valid when an
     /// admin session is already authenticated — first-time setup still
@@ -288,6 +431,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// HF_ENDPOINT env var to the HF default (huggingface.co). Patches in-
     /// place via `omlx/admin/routes.py:2804`.
     var hfEndpoint: String? = nil
+    /// Hugging Face access token. Empty string clears the stored token.
+    /// The server never returns it; `huggingface.token_set` reports presence.
+    var hfToken: String? = nil
     /// Discover MLX-compatible models from the standard Hugging Face Hub
     /// local cache. Server default is true.
     var hfCacheEnabled: Bool? = nil
@@ -320,6 +466,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// When the requested model isn't loaded, fall back to any loaded
     /// model rather than 404.
     var modelFallback: Bool? = nil
+    var singleModelMode: Bool? = nil
     /// Ordered model roots. The first directory is the primary download
     /// target; all entries are scanned for local models.
     var modelDirs: [String]? = nil
@@ -327,6 +474,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// Multi-block prefill — splits long prompts across scheduler ticks.
     var chunkedPrefill: Bool? = nil
     var prefillPriority: String? = nil
+    var concurrentPriority: String? = nil
 
     var cacheEnabled: Bool? = nil
     var hotCacheOnly: Bool? = nil
@@ -346,4 +494,28 @@ struct UpdateGlobalSettingsResponse: Decodable, Sendable {
     let success: Bool
     let message: String?
     let runtimeApplied: [String]?
+}
+
+struct WebSearchTestRequest: Encodable, Equatable, Sendable {
+    let provider: String
+    let braveApiKey: String
+    let searxngUrl: String
+    let ddgsBackends: String
+    let maxResults: Int
+}
+
+struct WebSearchTestResponse: Decodable, Sendable {
+    struct Result: Decodable, Sendable {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    struct Failure: Decodable, Sendable {
+        let message: String
+    }
+
+    let ok: Bool
+    let results: [Result]?
+    let error: Failure?
 }

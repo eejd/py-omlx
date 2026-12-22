@@ -33,6 +33,7 @@ import mlx.core as mx
 from .paged_ssd_cache import (
     _extract_tensor_bytes,
     _fsync_parent_dir,
+    _unique_tmp_path,
     _write_safetensors_no_mx,
 )
 
@@ -80,6 +81,8 @@ class VisionFeatureSSDCache:
         max_size_bytes: Maximum SSD cache size in bytes (default 10GB).
         max_memory_entries: Maximum in-memory LRU entries (default 20).
         max_memory_bytes: Maximum in-memory LRU size in bytes (default 1GB).
+        numerics: The model's numerics revision. Features stored under another
+            revision never match.
     """
 
     def __init__(
@@ -88,8 +91,10 @@ class VisionFeatureSSDCache:
         max_size_bytes: int = 10 * 1024**3,
         max_memory_entries: int = 20,
         max_memory_bytes: int = 1024**3,
+        numerics: Optional[str] = None,
     ):
         self._cache_dir = cache_dir
+        self._numerics = numerics
         self._max_size_bytes = max_size_bytes
         self._max_memory_entries = max_memory_entries
         self._max_memory_bytes = max_memory_bytes
@@ -145,6 +150,7 @@ class VisionFeatureSSDCache:
         Returns:
             Cached mx.array features, or None on miss.
         """
+        model_name = self._model_key(model_name)
         key = _composite_key(model_name, image_hash)
 
         # Check memory LRU
@@ -163,8 +169,8 @@ class VisionFeatureSSDCache:
                     entry = self._ssd_index.get(key)
                     grid = entry.grid if entry is not None else None
                 with self._memory_lock:
-                    self._memory_put(key, features)
-                    if grid is not None:
+                    resident = self._memory_put(key, features)
+                    if grid is not None and resident:
                         self._memory_grid[key] = grid
                 self._stats["hits"] += 1
                 self._stats["ssd_loads"] += 1
@@ -190,12 +196,21 @@ class VisionFeatureSSDCache:
             features: Evaluated mx.array (or list of mx.array for multi-image).
             grid: Optional per-image patch grid ``[t, h, w]``.
         """
+        if not self._features_finite(features):
+            logger.warning(
+                "Refusing to cache non-finite vision features for %s (%s)",
+                model_name,
+                image_hash[:16],
+            )
+            return
+
+        model_name = self._model_key(model_name)
         key = _composite_key(model_name, image_hash)
 
         # Store in memory LRU
         with self._memory_lock:
-            self._memory_put(key, features)
-            if grid is not None:
+            resident = self._memory_put(key, features)
+            if grid is not None and resident:
                 self._memory_grid[key] = list(grid)
 
         # Enqueue SSD write
@@ -206,7 +221,7 @@ class VisionFeatureSSDCache:
 
     def get_grid(self, image_hash: str, model_name: str) -> Optional[List[int]]:
         """Return the cached patch grid ``[t, h, w]``, or None if not stored."""
-        key = _composite_key(model_name, image_hash)
+        key = _composite_key(self._model_key(model_name), image_hash)
         with self._memory_lock:
             grid = self._memory_grid.get(key)
         if grid is not None:
@@ -216,6 +231,12 @@ class VisionFeatureSSDCache:
                 entry = self._ssd_index.get(key)
                 return entry.grid if entry is not None else None
         return None
+
+    def _model_key(self, model_name: str) -> str:
+        # Stored in SSD metadata too, so the revision survives a restart scan.
+        if self._numerics is None:
+            return model_name
+        return f"{model_name}#numerics={self._numerics}"
 
     def close(self) -> None:
         """Shut down the background writer and flush pending writes."""
@@ -243,24 +264,23 @@ class VisionFeatureSSDCache:
 
     # ── Memory LRU helpers ──────────────────────────────────────────
 
-    def _memory_put(self, key: str, features: Any) -> None:
+    def _memory_put(self, key: str, features: Any) -> bool:
         """Insert into memory LRU, evicting oldest if over limits.
+
+        Returns False when an entry larger than the budget evicts itself.
 
         Caller must hold _memory_lock.
         """
         nbytes = self._features_bytes(features)
         if key in self._memory_cache:
             self._memory_cache.move_to_end(key)
-            self._memory_cache[key] = features
             self._memory_bytes += nbytes - self._memory_entry_bytes.get(key, 0)
-            self._memory_entry_bytes[key] = nbytes
-            return
-
+        else:
+            self._memory_bytes += nbytes
         self._memory_cache[key] = features
         self._memory_entry_bytes[key] = nbytes
-        self._memory_bytes += nbytes
 
-        # Evict oldest if over either limit
+        # Evict oldest if over either limit, including after a replace.
         while self._memory_cache and (
             self._memory_bytes > self._max_memory_bytes
             or len(self._memory_cache) > self._max_memory_entries
@@ -268,6 +288,7 @@ class VisionFeatureSSDCache:
             evicted_key, _ = self._memory_cache.popitem(last=False)
             self._memory_bytes -= self._memory_entry_bytes.pop(evicted_key, 0)
             self._memory_grid.pop(evicted_key, None)
+        return key in self._memory_cache
 
     @staticmethod
     def _features_bytes(features: Any) -> int:
@@ -275,6 +296,11 @@ class VisionFeatureSSDCache:
         if isinstance(features, (list, tuple)):
             return sum(int(f.nbytes) for f in features)
         return int(features.nbytes)
+
+    @staticmethod
+    def _features_finite(features: mx.array | list[mx.array]) -> bool:
+        tensors = features if isinstance(features, (list, tuple)) else [features]
+        return mx.stack([mx.isfinite(t).all() for t in tensors]).all().item()
 
     # ── SSD persistence ─────────────────────────────────────────────
 
@@ -431,6 +457,9 @@ class VisionFeatureSSDCache:
                         )
                         return None
 
+            if not self._features_finite(features):
+                raise ValueError("cached vision features contain NaN or Inf")
+
             # Update access time
             with self._ssd_lock:
                 if key in self._ssd_index:
@@ -546,9 +575,7 @@ class VisionFeatureSSDCache:
 
             try:
                 file_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path = file_path.with_name(
-                    file_path.stem + "_tmp.safetensors"
-                )
+                temp_path = _unique_tmp_path(file_path)
                 actual_size = _write_safetensors_no_mx(
                     str(temp_path), tensors_raw, metadata
                 )

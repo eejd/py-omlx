@@ -42,7 +42,6 @@ final class MenubarController: NSObject {
     private let openModelSettings: (String) -> Void
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
-    private let requestQuit: () -> Void
 
     private var statusItem: NSStatusItem
     private let menu = NSMenu()
@@ -87,6 +86,7 @@ final class MenubarController: NSObject {
     private var systemStatsTimer: Timer?
     private var systemStatsTimerInterval: TimeInterval = 0
     private var systemStatsSubmenuOpen = false
+    private var mainMenuOpen = false
     private var lastSystemTickAt: Date?
     private var cpuPanelHost: NSHostingView<AnyView>?
     private var gpuPanelHost: NSHostingView<AnyView>?
@@ -109,8 +109,7 @@ final class MenubarController: NSObject {
         client: OMLXClient? = nil,
         openModelSettings: @escaping (String) -> Void = { _ in },
         openAppView: @escaping () -> Void = {},
-        openAppearanceSettings: @escaping () -> Void = {},
-        requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        openAppearanceSettings: @escaping () -> Void = {}
     ) {
         self.server = server
         self.config = config
@@ -120,7 +119,6 @@ final class MenubarController: NSObject {
         self.openModelSettings = openModelSettings
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
-        self.requestQuit = requestQuit
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -426,9 +424,12 @@ final class MenubarController: NSObject {
 
         // Icon swap — outline when not actively serving, filled otherwise.
         // Live throughput lives in the dedicated LIV/AVG/ALL metric items,
-        // so the main item stays a fixed square icon.
-        let serving = state.isRunningLike
-        statusItem.button?.image = serving ? iconFilled : iconOutline
+        // so the main item stays a fixed square icon. This runs on every stats
+        // tick, and assigning even the same image redraws the item.
+        let icon = state.isRunningLike ? iconFilled : iconOutline
+        if statusItem.button?.image !== icon {
+            statusItem.button?.image = icon
+        }
     }
 
     private func refreshUpdateMenuItem() {
@@ -635,13 +636,9 @@ final class MenubarController: NSObject {
         let liveActivity = statsPoller?.liveStats?.liveActivity
         let alltime = statsPoller?.alltimeStats
         if session == nil && alltime == nil {
-            statsSubmenu.addItem(disabled(statsPoller == nil
-                                          ? String(localized: "menubar.stats.no_api_key",
-                                                   defaultValue: "Set OMLX_API_KEY to enable stats",
-                                                   comment: "Disabled placeholder in the Serving Stats submenu when no API key is configured")
-                                          : String(localized: "menubar.stats.loading",
-                                                   defaultValue: "Loading stats…",
-                                                   comment: "Disabled placeholder shown while stats are loading")))
+            statsSubmenu.addItem(disabled(String(localized: "menubar.stats.loading",
+                                                 defaultValue: "Loading stats…",
+                                                 comment: "Disabled placeholder shown while stats are loading")))
             return
         }
 
@@ -662,11 +659,11 @@ final class MenubarController: NSObject {
         appendStat(String(localized: "menubar.stats.total_tokens",
                           defaultValue: "Total Tokens Processed",
                           comment: "Stats row label for total tokens processed"),
-                   compact(session?.totalPromptTokens))
+                   CountFormat.compact(session?.totalPromptTokens))
         appendStat(String(localized: "menubar.stats.cached_tokens",
                           defaultValue: "Cached Tokens",
                           comment: "Stats row label for cached tokens count"),
-                   compact(session?.totalCachedTokens))
+                   CountFormat.compact(session?.totalCachedTokens))
         appendStat(String(localized: "menubar.stats.cache_efficiency",
                           defaultValue: "Cache Efficiency",
                           comment: "Stats row label for the cache efficiency percentage"),
@@ -685,14 +682,22 @@ final class MenubarController: NSObject {
         statsSubmenu.addItem(disabled(String(localized: "menubar.stats.alltime_section",
                                              defaultValue: "All-Time",
                                              comment: "Section header inside the Serving Stats submenu for all-time metrics")))
+        // All-time stats come from an admin endpoint that needs the API key.
+        // The poller reloads the key after launch, so ask it, not the launch config.
+        if statsPoller?.hasAPIKey == false {
+            statsSubmenu.addItem(disabled(String(localized: "menubar.stats.no_api_key",
+                                                 defaultValue: "Set an API key in the Security screen to enable stats",
+                                                 comment: "Disabled placeholder in the All-Time section of the Serving Stats submenu when no API key is configured")))
+            return
+        }
         appendStat(String(localized: "menubar.stats.total_tokens",
                           defaultValue: "Total Tokens Processed",
                           comment: "Stats row label for total tokens processed"),
-                   compact(alltime?.totalPromptTokens))
+                   CountFormat.compact(alltime?.totalPromptTokens))
         appendStat(String(localized: "menubar.stats.cached_tokens",
                           defaultValue: "Cached Tokens",
                           comment: "Stats row label for cached tokens count"),
-                   compact(alltime?.totalCachedTokens))
+                   CountFormat.compact(alltime?.totalCachedTokens))
         appendStat(String(localized: "menubar.stats.cache_efficiency",
                           defaultValue: "Cache Efficiency",
                           comment: "Stats row label for the cache efficiency percentage"),
@@ -700,7 +705,7 @@ final class MenubarController: NSObject {
         appendStat(String(localized: "menubar.stats.total_requests",
                           defaultValue: "Total Requests",
                           comment: "Stats row label for total request count"),
-                   compact(alltime?.totalRequests))
+                   CountFormat.compact(alltime?.totalRequests))
     }
 
     // MARK: - Pollers
@@ -816,6 +821,7 @@ final class MenubarController: NSObject {
 
     @objc private func statsDidUpdate(_ note: Notification) {
         if let poller = note.object as? MenubarStatsPoller,
+           poller.lastTickWasSuccess,
            let lastStatusSuccessAt = poller.lastStatusSuccessAt {
             server?.recordAuxiliaryHealthSuccess(at: lastStatusSuccessAt)
         }
@@ -836,11 +842,10 @@ final class MenubarController: NSObject {
             serverRunning: serverIsRunning && tickOK
         )
         metricItemsController.sync()
-        // Stats only need to redraw if the submenu is open or about to open;
-        // menuWillOpen (NSMenuDelegate) handles the latter, so for now we
-        // rebuild eagerly — the next render will pick up fresh values.
         refreshMenuState()
-        rebuildStatsSubmenu()
+        if mainMenuOpen {
+            rebuildStatsSubmenu()
+        }
     }
 
     @objc private func updateStateChanged(_ note: Notification) {
@@ -929,6 +934,8 @@ final class MenubarController: NSObject {
         } ?? String(localized: "menubar.alert.pid_unknown",
                     defaultValue: "unknown PID",
                     comment: "Substring used when the conflicting process PID couldn't be determined")
+
+        let canAct = conflict.isOMLX && conflict.pid != nil
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
                      defaultValue: "Another oMLX server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
@@ -936,11 +943,38 @@ final class MenubarController: NSObject {
             : String(localized: "menubar.alert.port_in_use.other",
                      defaultValue: "Another process (\(pidStr)) is listening on port \(String(port)). Choose a different port in Settings or terminate that process.",
                      comment: "Port-conflict alert body when an unrelated process owns the port")
-        alert.addButton(withTitle: String(localized: "menubar.alert.ok",
-                                          defaultValue: "OK",
-                                          comment: "Default dismiss button on the port-conflict alert"))
+
+        if canAct {
+            alert.addButton(withTitle: String(localized: "menubar.alert.take_over",
+                                              defaultValue: "Take Over",
+                                              comment: "Port-conflict alert button that adopts the already-running oMLX server instead of starting a new one"))
+            alert.addButton(withTitle: String(localized: "menubar.alert.stop_it",
+                                              defaultValue: "Stop It",
+                                              comment: "Port-conflict alert button that terminates the conflicting oMLX server"))
+            alert.addButton(withTitle: String(localized: "common.cancel", defaultValue: "Cancel"))
+        } else {
+            alert.addButton(withTitle: String(localized: "menubar.alert.ok",
+                                              defaultValue: "OK",
+                                              comment: "Default dismiss button on the port-conflict alert"))
+        }
         alert.window.level = .floating
-        alert.runModal()
+
+        guard canAct else {
+            alert.runModal()
+            return
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            _ = server?.adoptExternal(conflict)
+        case .alertSecondButtonReturn:
+            guard let server else { break }
+            _ = server.adoptExternal(conflict)
+            Task { @MainActor in
+                await server.stop()
+            }
+        default:
+            lastPresentedPortConflictKey = nil
+        }
     }
 
     private func presentServerFailureAlert(message: String, logURL: URL) {
@@ -1029,11 +1063,7 @@ final class MenubarController: NSObject {
     }
 
     @objc private func quitApp() {
-        // Real quit (menubar item) — calls AppDelegate.requestQuit which
-        // sets the explicit-quit flag and then terminates. Cmd-Q / Dock →
-        // Quit go through `applicationShouldTerminate` and are intercepted
-        // to close the window only.
-        requestQuit()
+        NSApp.terminate(nil)
     }
 
     // MARK: - Models submenu
@@ -1334,14 +1364,6 @@ final class MenubarController: NSObject {
         statsSubmenu.addItem(it)
     }
 
-    private func compact(_ value: Int?) -> String {
-        guard let n = value else { return "—" }
-        if n >= 1_000_000_000 { return String(format: "%.1fB", Double(n) / 1e9) }
-        if n >= 1_000_000     { return String(format: "%.1fM", Double(n) / 1e6) }
-        if n >= 1_000         { return String(format: "%.1fK", Double(n) / 1e3) }
-        return "\(n)"
-    }
-
     private func percent(_ value: Double?) -> String {
         guard let v = value else { return "—" }
         return String(format: "%.1f%%", v)
@@ -1411,7 +1433,9 @@ extension MenubarController {
     ///
     /// Internal (not private) so `MenubarControllerPortTests` can exercise
     /// it without a live `NSStatusBar`.
-    static func webAdminURL(host: String, port: Int, apiKey: String?) -> URL? {
+    static func webAdminURL(
+        host: String, port: Int, apiKey: String?, redirect: String = "/admin/dashboard"
+    ) -> URL? {
         guard let baseURL = AppConfig.httpURL(
             host: AppConfig.connectableHost(for: host),
             port: port
@@ -1421,7 +1445,7 @@ extension MenubarController {
             return nil
         }
         comps.path = "/admin/auto-login"
-        var items = [URLQueryItem(name: "redirect", value: "/admin/dashboard")]
+        var items = [URLQueryItem(name: "redirect", value: redirect)]
         if let key = apiKey, !key.isEmpty {
             items.append(URLQueryItem(name: "key", value: key))
         }
@@ -1494,6 +1518,7 @@ extension MenubarController: NSMenuDelegate {
         // on a click that lands on our own main status item.
         metricItemsController.closeAllPopovers()
         systemItemsController.closeAllPopovers()
+        mainMenuOpen = true
         refreshMenuState()
         rebuildStatsSubmenu()
         rebuildModelsSubmenu()
@@ -1501,6 +1526,9 @@ extension MenubarController: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu {
+            mainMenuOpen = false
+        }
         // The submenu posts its own close; the main-menu close is the
         // belt-and-suspenders for teardown paths that skip it.
         if menu === systemStatsSubmenu || menu === self.menu {
