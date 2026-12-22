@@ -1609,6 +1609,12 @@ raise SystemExit(2)
             first_token_at=first_token_at,
         )
 
+    def _rendered_prompt_input(
+        self, prompt: str, prepared: tuple[str, list[int]] | None
+    ) -> str | list[int]:
+        # Rank-zero workers tokenize the rendered text on the completions endpoint.
+        return prompt
+
     async def generate(
         self,
         prompt: str,
