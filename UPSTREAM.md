@@ -3,7 +3,8 @@
 Release base: `jundot/omlx` tag `v0.8.8` (9e7ef0703f902d0bbcdd5e61f707aef590cc9359).
 `integrate/v0.8.8` = `origin/local` (2b7a88f3, fork patches on v0.7.0) merged `--no-ff` with
 `v0.8.8` (8ad1e457), then `topic/py314-transformers-5.27` (13dd0ca0) merged `--no-ff` (03d7fa80),
-then the qwen35 guard revert (7b16a1bd), then this file. Not tagged. Upstream `main` is not merged.
+then the qwen35 guard revert (7b16a1bd), then this file, then `topic/bos-partial-prefix` merged
+`--no-ff` (48c5d8e0). Not tagged. Upstream `main` is not merged.
 
 ## Fork patch disposition against v0.8.8
 
@@ -14,6 +15,11 @@ then the qwen35 guard revert (7b16a1bd), then this file. Not tagged. Upstream `m
 | `0ecc0dc7` | `topic/cluster-shim-non-text` (#11) | kept | upstream v0.8.8 still reads without the non-text guard; `test_cluster_worker_shim` passes | not submitted; nothing posted upstream before soak (ADR-0008; eejd/py-omlx#1) |
 | `d13a230c`, `98c6939d`, `22417628` | `topic/qwen35-gdn-prework-guard` (#7) | superseded, reverted in `7b16a1bd` | the guard required `_qwen3_5_advance_left_padding_info` (present up to `86859618^`), which no mlx-vlm revision in use exports (`36494b42` 0.8.1, `0.8.3-local01`, `integrate/v0.8.6` e8fed8d9 export only `_qwen3_5_advance_lengths_info`). Upstream mlx-vlm `86859618` ("Fix incorrect optimization in Qwen3.5 left padding for batches") removed the left-padding helper; upstream v0.8.8 prework needs only the lengths helper. Revert is clean; no `_qwen3_5_advance_left_padding_info` reference remains in `omlx/` or `tests/` except upstream's `getattr(..., None)` probe in `omlx/patches/qwen35_ane_prefill.py`. | not submitted; reverted before any submission |
 | `53aaa0dc` | `topic/mllm-no-double-bos` (#8) | superseded: upstream `7a4ea399` (#4508) moved DFlash into the batched engines and removed `engine/dflash.py`; the BOS rule is covered by `TestBatchedEngineChatBos` | upstream tag + merge conflict resolution (8ad1e457) | not submitted; covered by upstream #4508 |
+| `29785f6e` | `topic/bos-partial-prefix` (seeded from the integrate head: the BOS code exists only in the merge resolution) | new: distributed partial chat sends rendered text; shared system-prefix ids use `encode_rendered_prompt` | two distributed regressions and one prefix regression | not submitted; nothing posted upstream before soak (ADR-0008) |
+
+Known limitation (same as v0.8.8): on the distributed partial path the remote `/v1/completions`
+adds default special tokens to the rendered text, so a template that emits BOS itself gets two.
+Stripping BOS on the client would leave tokenizers that add none without it.
 
 ## Dependency bounds (release + topic)
 
