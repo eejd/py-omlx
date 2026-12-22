@@ -34,7 +34,7 @@ then the qwen35 guard revert (7b16a1bd), then this file. Not tagged. Upstream `m
 MacPorts Portfile (`py314-omlx-local`) must: accept Python 3.14; use transformers 5.27.1 and
 tokenizers 0.23.3 (not 1.0.0); keep mlx 0.32.5 and the mlx-lm/mlx-vlm local providers.
 
-## Tests run (this tree, head 7b16a1bd + this commit)
+## Tests run (this tree, head 48c5d8e0)
 
 - Affected set: `tests/test_utils_tokenizer.py`, `test_batched_engine.py`, `test_vlm_engine.py`,
   `test_rendered_prompt_count_sites.py`, `test_cluster_worker_shim.py`, `test_qwen35_gdn_prework.py`.
@@ -50,3 +50,8 @@ tokenizers 0.23.3 (not 1.0.0); keep mlx 0.32.5 and the mlx-lm/mlx-vlm local prov
   Result: **610 passed, 0 failed**.
 - Pure `v0.8.8` tag, same venv: `test_qwen35_gdn_prework.py` 262 passed (before the revert).
 - Full suite not run.
+- Review round (head 48c5d8e0, `topic/bos-partial-prefix` 29785f6e/dbc4c223 merged `--no-ff`), same venv (a):
+  6-file affected set: **611 passed, 0 failed**. Plus `test_distributed_engine.py`,
+  `test_cluster_dashboard_active_models.py`, `test_cluster_engine_pool.py`: **702 passed in total, 0 failed**
+  (`/tmp/llm1127/omlx_review_final.txt`). The cohort-provider run (b) was not repeated on this head.
+- New regressions (partial distributed chat x2, system-prefix BOS x1) fail on `ee26e3a8` and pass on `48c5d8e0`.
