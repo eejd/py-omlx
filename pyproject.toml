@@ -19,7 +19,7 @@ dynamic = ["version"]
 description = "LLM inference server, optimized for your Mac"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 authors = [
     {name = "omlx contributors"}
 ]
@@ -52,7 +52,7 @@ dependencies = [
     # mlx-vlm custom processors bypass HF AutoProcessor, so torch is not required
     # The mlx-lm pin above includes the NewlineTokenizer registration fix
     # required by transformers 5.13+. mlx-vlm requires the 5.14 processor API.
-    "transformers>=5.25.0,<5.26",
+    "transformers>=5.25.0,<5.28",
     # transformers 5.x's tokenization_mistral_common module imports
     # ReasoningEffort from mistral_common (added in 1.10). The audio extras
     # transitively pull mistral-common via mlx-audio[stt], which historically
@@ -62,7 +62,8 @@ dependencies = [
     # without the audio extra installed.
     # See pmarreck/omlx#1 for full repro and root cause.
     "mistral-common>=1.10",
-    "tokenizers>=0.19.0",
+    # tokenizers 1.0 is not validated with transformers 5.27 yet; keep it capped.
+    "tokenizers>=0.23.1,<1.0",
     # The admin downloader calls snapshot_download(dry_run=True) (1.0.0+)
     # and cancels xet transfers via utils._xet.abort_xet_session, which was
     # added in 1.19.0 together with the session-based xet download path
