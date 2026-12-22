@@ -10,8 +10,12 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import mlx.core as mx
 import pytest
 
+import omlx.engine_pool as engine_pool_module
+from omlx.engine.batched import BatchedEngine
+from omlx.engine_core import AsyncEngineCore
 from omlx.engine_pool import (
     EngineEntry,
     EnginePool,
@@ -25,11 +29,15 @@ from omlx.exceptions import (
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
+    RequestAbortedError,
+    is_metal_out_of_memory,
 )
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
+from tests.test_cluster_engine_pool import _deployment
 
 
 def _make_pool(ceiling: int | None = None, **kwargs) -> EnginePool:
@@ -46,30 +54,6 @@ def _make_pool(ceiling: int | None = None, **kwargs) -> EnginePool:
     else:
         pool._get_final_ceiling = lambda c=int(ceiling): c
     return pool
-
-
-@pytest.fixture
-def mock_model_dir(tmp_path):
-    """Create a mock model directory with multiple models."""
-    # Create model-a (1GB)
-    model_a = tmp_path / "model-a"
-    model_a.mkdir()
-    (model_a / "config.json").write_text(json.dumps({"model_type": "llama"}))
-    (model_a / "model.safetensors").write_bytes(b"0" * (1024 * 1024 * 1024))  # 1GB
-
-    # Create model-b (2GB)
-    model_b = tmp_path / "model-b"
-    model_b.mkdir()
-    (model_b / "config.json").write_text(json.dumps({"model_type": "qwen"}))
-    (model_b / "model.safetensors").write_bytes(b"0" * (2 * 1024 * 1024 * 1024))  # 2GB
-
-    # Create model-c (500MB MLLM)
-    model_c = tmp_path / "model-c"
-    model_c.mkdir()
-    (model_c / "config.json").write_text(json.dumps({"vision_config": {}}))
-    (model_c / "model.safetensors").write_bytes(b"0" * (512 * 1024 * 1024))  # 500MB
-
-    return tmp_path
 
 
 @pytest.fixture
@@ -127,6 +111,12 @@ class TestEnginePoolInit:
         assert pool.model_count == 2
         assert "model-a" in pool.get_model_ids()
         assert "model-b" in pool.get_model_ids()
+
+    def test_discover_models_missing_sole_dir(self, tmp_path):
+        """A sole unavailable model dir is skipped instead of failing startup."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(tmp_path / "missing"))
+        assert pool.model_count == 0
 
     def test_discover_models_with_pinned(self, small_mock_model_dir):
         """Test model discovery with pinned models."""
@@ -465,13 +455,99 @@ class TestEnginePoolErrors:
                 get_settings=lambda mid: SimpleNamespace(
                     moe_expert_offload_enabled=True,
                     moe_expert_offload_resident_fraction=0.25,
-                )
+                ),
+                get_exposed_profile_runtime_settings=lambda mid: [],
             )
             mock_engine = MagicMock()
             mock_engine.start = AsyncMock()
             with patch("omlx.engine_pool.BatchedEngine", return_value=mock_engine):
                 asyncio.run(pool.get_engine("model-a"))
             assert pool._entries["model-a"].engine is mock_engine
+
+    def test_moe_offload_fit_leaves_prompt_reserve(self, small_mock_model_dir):
+        """The residency hint is sized by admission arithmetic against the
+        prompt line (ceiling x headroom) less other loaded models and the
+        prompt reserve. Same fixture as above: size = 75 * capacity - 400
+        bytes, capacity floored at 8."""
+        experts = {}
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for field, width in (("weight", 4), ("scales", 1)):
+                experts[f"model.layers.0.mlp.switch_glu.{proj}.{field}"] = mx.zeros(
+                    (32, 5, width), dtype=mx.uint8
+                )
+        mx.save_safetensors(
+            str(small_mock_model_dir / "model-a" / "model.safetensors"), experts
+        )
+        pool = _make_pool()
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.estimated_size = 2000
+        settings = ModelSettings()
+        assert pool.moe_offload_fit(entry, settings, 2000)["status"] == "unknown"
+
+        pool._process_memory_enforcer = SimpleNamespace(_prefill_headroom_safety=0.9)
+        # Line 1800. Budget 1100 = capacity 20 = 64%, since 65% rounds to
+        # capacity 21 (1175 bytes). Another loaded model's 75 bytes -> 60%.
+        for reserve, others, expected in (
+            (700, 0, {"status": "fit", "max_percent": 64, "bytes": 1100}),
+            (700, 75, {"status": "fit", "max_percent": 60, "bytes": 1025}),
+            (1700, 0, {"status": "no_fit", "max_percent": None, "bytes": 0}),
+            (-300, 0, {"status": "resident", "max_percent": None, "bytes": 0}),
+        ):
+            pool._current_model_memory = others
+            with patch("omlx.engine_pool._MOE_OFFLOAD_PROMPT_RESERVE", reserve):
+                fit = pool.moe_offload_fit(entry, settings, 2000)
+                # A loaded entry carries its offload-adjusted runtime size.
+                entry.engine = MagicMock()
+                entry.runtime_estimated_size = 500
+                pool._current_model_memory = others + 500
+                assert pool.moe_offload_fit(entry, settings, 2000) == fit
+                entry.engine = entry.runtime_estimated_size = None
+            assert fit == {**expected, "reserve_bytes": reserve}
+        assert settings.moe_expert_offload_enabled is False
+
+    def test_moe_offload_fit_prefers_resident_table(self, tmp_path):
+        """A Qwen4 PLE table the load forces to mmap shrinks larger percents.
+        The hint keeps the table where the settings put it when that fits,
+        and falls back to the forced mmap only when nothing else does."""
+        entry = EngineEntry(
+            model_id="qwen4",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="qwen4_exp",
+            estimated_size=2700,
+        )
+        pool = _make_pool()
+        pool._process_memory_enforcer = SimpleNamespace(_prefill_headroom_safety=0.9)
+
+        def status(entry, p, *, ceiling=None, log_decision=True):
+            pct = round(p.moe_expert_offload_resident_fraction * 100)
+            if not p.moe_expert_offload_enabled:
+                pct = 100
+            resident, mmap = 1700 + 10 * pct, 200 + 10 * pct
+            forced = resident > 1800 >= mmap
+            return p.qwen4_ple_ssd_offload or forced, forced, (resident, mmap)
+
+        def size(entry, p, **_):
+            enabled, _, (resident, mmap) = status(entry, p)
+            return mmap if enabled else resident
+
+        # Line 1800; the table is forced above 10%.
+        with (
+            patch.object(pool, "_qwen4_ple_offload_status", status),
+            patch.object(pool, "_entry_runtime_resident_size", size),
+        ):
+            for reserve, requested, expected in (
+                (0, False, (10, 1800)),
+                (300, False, (95, 1150)),
+                (1700, False, (None, 0)),
+                (700, True, (90, 1100)),
+            ):
+                settings = ModelSettings(qwen4_ple_ssd_offload=requested)
+                with patch("omlx.engine_pool._MOE_OFFLOAD_PROMPT_RESERVE", reserve):
+                    fit = pool.moe_offload_fit(entry, settings, 2000)
+                assert (fit["max_percent"], fit["bytes"]) == expected
 
     def test_missing_model_path_removes_unloaded_entry(self, small_mock_model_dir):
         """A deleted model directory is removed and reported as not found."""
@@ -690,7 +766,27 @@ class TestQwenCpuShareMemoryEstimate:
 
         assert pool._entry_runtime_resident_size(entry, settings) == 2000
 
-    def test_qwen4_ple_offload_reduces_resident_projection(self, tmp_path):
+    @pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+    def test_skipped_vision_encoder_is_not_charged(self, family):
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type=family,
+        )
+        pool = _make_pool()
+        skip = ModelSettings(skip_vision_encoder=True)
+
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
+        assert pool._entry_runtime_resident_size(entry, skip) == 700
+
+    @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
+    def test_qwen4_ple_offload_reduces_resident_projection(
+        self, tmp_path, config_model_type
+    ):
         from omlx.model_settings import ModelSettings
         from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
             Qwen4ExpResidencyEstimate,
@@ -704,7 +800,7 @@ class TestQwenCpuShareMemoryEstimate:
             model_path=str(model),
             model_type="vlm",
             engine_type="vlm",
-            config_model_type="qwen4_exp",
+            config_model_type=config_model_type,
             estimated_size=1000,
         )
         estimate = Qwen4ExpResidencyEstimate(
@@ -920,13 +1016,30 @@ class TestQwenCpuShareMemoryEstimate:
         )
         pool._entries[entry.model_id] = entry
         settings = ModelSettings()
-        off = pool._engine_runtime_signature("v41", settings)
-        settings.deepseek_v41_ced_prefill_enabled = True
+        # Unset means on.
         on = pool._engine_runtime_signature("v41", settings)
-        assert off != on
         assert dict(on)["deepseek_v41_ced_prefill_enabled"] == "True"
         settings.deepseek_v41_ced_prefill_enabled = False
-        assert pool._engine_runtime_signature("v41", settings) == off
+        off = pool._engine_runtime_signature("v41", settings)
+        assert off != on
+        settings.deepseek_v41_ced_prefill_enabled = True
+        assert pool._engine_runtime_signature("v41", settings) == on
+
+    def test_activation_fp16_setting_changes_engine_signature(self, tmp_path):
+        from omlx.model_settings import ModelSettings
+
+        pool = _make_pool(ceiling=500)
+        entry = EngineEntry(
+            model_id="m", model_path=str(tmp_path), model_type="llm",
+            engine_type="batched", estimated_size=100,
+        )
+        pool._entries[entry.model_id] = entry
+        settings = ModelSettings()
+        off = pool._engine_runtime_signature("m", settings)
+        settings.activation_fp16_enabled = True
+        on = pool._engine_runtime_signature("m", settings)
+        assert off != on
+        assert dict(on)["activation_fp16_enabled"] == "True"
 
     @pytest.mark.asyncio
     async def test_v41_live_admission_keeps_viable_mmap_fallback(self, tmp_path):
@@ -1017,6 +1130,21 @@ class TestApplySettingsOverrides:
         assert pool.get_entry("model-b").model_type == "llm"
         assert pool.get_entry("model-b").engine_type == "batched"
 
+    def test_decision_override_selects_decision_engine(self, small_mock_model_dir):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        from omlx.model_settings import ModelSettings
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value = ModelSettings(
+            model_type_override="decision"
+        )
+        pool.apply_settings_overrides(settings_manager)
+
+        assert pool.get_entry("model-a").model_type == "decision"
+        assert pool.get_entry("model-a").engine_type == "decision"
+
     def test_no_override_leaves_entry_unchanged(self, small_mock_model_dir):
         """Test that None override doesn't change entry types."""
         pool = _make_pool(ceiling=10 * 1024**3)
@@ -1031,6 +1159,101 @@ class TestApplySettingsOverrides:
 
         assert pool.get_entry("model-a").model_type == "llm"
         assert pool.get_entry("model-a").engine_type == "batched"
+
+    def test_new_models_get_recommended_sampling(self, tmp_path):
+        models = tmp_path / "models"
+        for name, model_type, generation in (
+            (
+                "plain",
+                "llama",
+                {"do_sample": False, "temperature": 0.6, "top_p": 0.9, "top_k": -1},
+            ),
+            ("family", "qwen3", None),
+            ("custom", "llama", {"temperature": 0.3}),
+            ("bare", "llama", None),
+        ):
+            path = models / name
+            path.mkdir(parents=True)
+            (path / "config.json").write_text(json.dumps({"model_type": model_type}))
+            (path / "model.safetensors").write_bytes(b"0" * 1024)
+            if generation is not None:
+                (path / "generation_config.json").write_text(json.dumps(generation))
+        manager = ModelSettingsManager(tmp_path / "settings")
+        manager.set_settings("custom", ModelSettings(model_alias="mine"))
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(models))
+
+        pool.apply_settings_overrides(manager)
+
+        # do_sample is ignored and top_k -1 means disabled.
+        assert manager.get_settings("plain").to_dict() == (
+            ModelSettings(temperature=0.6, top_p=0.9, top_k=0).to_dict()
+        )
+        assert manager.get_settings("family").to_dict() == (
+            ModelSettings(top_k=20, top_p=0.95).to_dict()
+        )
+        assert manager.get_settings("custom").temperature is None
+        assert not manager.has_settings("bare")
+
+        # A value the user clears stays cleared on the next discovery.
+        manager.set_settings("plain", ModelSettings())
+        pool.apply_settings_overrides(manager)
+        assert manager.get_settings("plain").temperature is None
+        reloaded = ModelSettingsManager(tmp_path / "settings")
+        assert reloaded.get_settings("family").top_k == 20
+
+    def test_new_lightning_mtp_checkpoints_start_with_mtp_on(self, tmp_path):
+        models = tmp_path / "models"
+        config = {"model_type": "qwen3_5", "text_config": {"mtp_num_hidden_layers": 1}}
+        builds = (("mtp", True), ("stripped", False), ("saved", True))
+        for name, has_mtp_weights in builds:
+            path = models / name
+            path.mkdir(parents=True)
+            (path / "config.json").write_text(json.dumps(config))
+            (path / "model.safetensors").write_bytes(b"0" * 1024)
+            weight_map = {
+                "language_model.model.embed_tokens.weight": "model.safetensors"
+            }
+            if has_mtp_weights:
+                weight_map["language_model.mtp.fc.weight"] = "model.safetensors"
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": weight_map})
+            )
+        manager = ModelSettingsManager(tmp_path / "settings")
+        manager.set_settings("saved", ModelSettings(model_alias="mine"))
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(models))
+
+        pool.apply_settings_overrides(manager)
+
+        assert manager.get_settings("mtp").mtp_enabled is True
+        # Config heads without MTP tensors cannot run Lightning MTP.
+        assert not manager.get_settings("stripped").mtp_enabled
+        # Saved settings are the user's; discovery does not touch them.
+        assert not manager.get_settings("saved").mtp_enabled
+
+    def test_recommended_sampling_keeps_ocr_defaults(self, tmp_path):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"temperature": 0.7, "top_p": 0.8})
+        )
+        entry = EngineEntry(
+            model_id="ocr",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+
+        assert EnginePool.recommended_sampling_settings(entry) == {
+            "temperature": 0.0,
+            "top_p": 0.8,
+            "repetition_penalty": 1.1,
+        }
+        entry.config_model_type = "diffusion_gemma"
+        assert EnginePool.recommended_sampling_settings(entry) == {"temperature": 0.7}
+        entry.model_type = "embedding"
+        assert EnginePool.recommended_sampling_settings(entry) == {}
 
 
 class TestVLMFallback:
@@ -1068,6 +1291,33 @@ class TestVLMFallback:
         assert entry.model_type == "llm"
         assert entry.engine_type == "batched"
         assert entry.engine is mock_batched_engine
+
+    @pytest.mark.asyncio
+    async def test_cluster_deployment_runs_a_vlm_checkpoint_distributed(
+        self, small_mock_model_dir
+    ):
+        """A coordinator holding a VLM checkpoint serves it through its ranks."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = entry.engine_type = "vlm"
+        deployment = _deployment(entry.model_path)
+        pool._cluster_registry = SimpleNamespace(get_for_model=lambda _: deployment)
+        distributed = MagicMock()
+        distributed.start = AsyncMock()
+
+        with (
+            patch(
+                "omlx.engine.distributed.DistributedBatchedEngine",
+                return_value=distributed,
+            ) as cls,
+            patch("omlx.engine_pool.VLMBatchedEngine") as local,
+        ):
+            await pool._load_engine("model-a")
+
+        assert entry.engine is distributed
+        assert cls.call_args.kwargs["vision_checkpoint"] is True
+        local.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_non_vlm_failure_still_raises(self, small_mock_model_dir):
@@ -1391,66 +1641,6 @@ class TestEnginePoolLRU:
         assert victim == "model-a"
 
 
-class TestEnginePoolDFlashIsolation:
-    """Tests for DFlash process-global runtime isolation."""
-
-    class DFlashEngine:
-        def __init__(self, *, active: bool = False):
-            self.active = active
-
-        def has_active_requests(self):
-            return self.active
-
-    class OtherEngine:
-        def has_active_requests(self):
-            return False
-
-    @staticmethod
-    def _entry(model_id: str, engine) -> EngineEntry:
-        return EngineEntry(
-            model_id=model_id,
-            model_path=f"/models/{model_id}",
-            model_type="llm",
-            engine_type="batched",
-            estimated_size=1024,
-            engine=engine,
-        )
-
-    @pytest.mark.asyncio
-    async def test_unload_other_dflash_engines_unloads_idle_dflash_only(self):
-        pool = EnginePool()
-        pool._entries["old-dflash"] = self._entry("old-dflash", self.DFlashEngine())
-        pool._entries["other"] = self._entry("other", self.OtherEngine())
-        pool._entries["new-dflash"] = self._entry("new-dflash", None)
-
-        unloaded = []
-
-        async def fake_unload(model_id):
-            unloaded.append(model_id)
-            pool._entries[model_id].engine = None
-
-        pool._unload_engine = fake_unload
-
-        await pool._unload_other_dflash_engines("new-dflash")
-
-        assert unloaded == ["old-dflash"]
-        assert pool._entries["other"].engine is not None
-
-    @pytest.mark.asyncio
-    async def test_unload_other_dflash_engines_blocks_active_dflash(self):
-        pool = EnginePool()
-        pool._entries["active-dflash"] = self._entry(
-            "active-dflash", self.DFlashEngine(active=True)
-        )
-        pool._entries["new-dflash"] = self._entry("new-dflash", None)
-        pool._unload_engine = AsyncMock()
-
-        with pytest.raises(RuntimeError, match="active-dflash"):
-            await pool._unload_other_dflash_engines("new-dflash")
-
-        pool._unload_engine.assert_not_awaited()
-
-
 class TestEnginePoolAsync:
     """Async tests for EnginePool (mocked)."""
 
@@ -1478,6 +1668,65 @@ class TestEnginePoolAsync:
         mock_engine.start.assert_called_once()
         assert pool.loaded_model_count == 1
         assert pool.current_model_memory > 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("startup_fails", [False, True])
+    async def test_cancelled_startup_drains_loader_before_stopping(
+        self, pool_with_mock_engines, startup_fails
+    ):
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        loop = asyncio.get_running_loop()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loading, release_loader = asyncio.Event(), threading.Event()
+        core_task = None
+        startup_settled = False
+
+        async def start():
+            nonlocal core_task, startup_settled
+            # BatchedEngine starts its core before loading a SpecPrefill draft.
+            core_task = asyncio.create_task(asyncio.Event().wait())
+            loading.set()
+            await loop.run_in_executor(executor, release_loader.wait, 5)
+            startup_settled = True
+            if startup_fails:
+                raise RuntimeError("draft startup failed")
+
+        async def stop():
+            assert startup_settled
+            core_task.cancel()
+            await asyncio.gather(core_task, return_exceptions=True)
+
+        engine = MagicMock(
+            start=AsyncMock(side_effect=start), stop=AsyncMock(side_effect=stop)
+        )
+        task = asyncio.create_task(pool.get_engine("model-a"))
+        try:
+            with (
+                patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+                patch.object(pool, "_schedule_failed_load_reclaim") as reclaim,
+            ):
+                await asyncio.wait_for(loading.wait(), 2)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+                    assert entry.is_loading and pool._lock.locked()
+                    engine.stop.assert_not_awaited()
+                release_loader.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            engine.stop.assert_awaited_once()
+            assert core_task.done()
+            reclaim.assert_called_once()
+            assert entry.engine is None and not entry.is_loading
+            assert not entry.load_failed
+            assert pool.current_model_memory == 0
+            assert not pool._lock.locked()
+        finally:
+            release_loader.set()
+            await asyncio.gather(task, return_exceptions=True)
+            executor.shutdown(wait=True)
 
     @pytest.mark.asyncio
     async def test_load_failure_is_cached_until_discovery_refresh(
@@ -1571,63 +1820,73 @@ class TestEnginePoolAsync:
         )
 
     @pytest.mark.asyncio
-    async def test_bundled_dflash_profile_switch_reloads_engine(
-        self, pool_with_mock_engines, small_mock_model_dir
+    async def test_dflash_enabled_without_resolvable_draft_warns_and_falls_back(
+        self, pool_with_mock_engines, caplog
     ):
+        """dflash_enabled without a resolvable draft warns and loads normally."""
         from omlx.model_settings import ModelSettings
 
         pool = pool_with_mock_engines
-        model_path = small_mock_model_dir / "model-a"
-        (model_path / "config.json").write_text(json.dumps({"model_type": "mimo_v2"}))
-        draft_path = model_path / "dflash"
-        draft_path.mkdir()
-        (draft_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "architectures": ["DFlashDraftModel"],
-                    "dflash_config": {
-                        "attention_value_scale": 0.612,
-                        "attention_sink_bias": True,
-                    },
-                }
-            )
-        )
-        (draft_path / "model.safetensors").touch()
-        (draft_path / "mask_embedding.pt").touch()
-        plain = ModelSettings()
-        bundled = ModelSettings(dflash_enabled=True)
-        tuned = ModelSettings(dflash_enabled=True, dflash_block_size=8)
-        explicit = ModelSettings(
-            dflash_enabled=True,
-            dflash_draft_model=str(draft_path),
-            dflash_block_size=8,
-        )
-        engines = [MagicMock() for _ in range(4)]
-        for engine in engines:
-            engine.start = AsyncMock()
-            engine.stop = AsyncMock()
+        mock_engine = MagicMock()
+        mock_engine.start = AsyncMock()
+        mock_engine.stop = AsyncMock()
 
         with (
-            patch(
-                "omlx.engine_pool.BatchedEngine", side_effect=[engines[0], engines[3]]
-            ),
-            patch("omlx.engine.dflash.DFlashEngine", side_effect=engines[1:3]) as load,
+            patch("omlx.engine_pool.BatchedEngine", return_value=mock_engine),
+            caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
         ):
-            for settings, expected in zip(
-                [plain, bundled, tuned, explicit, plain],
-                [engines[0], engines[1], engines[2], engines[2], engines[3]],
-                strict=True,
-            ):
-                assert (
-                    await pool.get_engine("model-a", runtime_settings=settings)
-                    is expected
-                )
+            engine = await pool.get_engine(
+                "model-a", runtime_settings=ModelSettings(dflash_enabled=True)
+            )
 
-        assert load.call_count == 2
-        assert load.call_args.kwargs["draft_model_path"] == str(draft_path)
-        for engine in engines[:3]:
-            engine.stop.assert_awaited_once()
-        engines[3].stop.assert_not_awaited()
+        assert engine is mock_engine
+        mock_engine.start.assert_called_once()
+        assert any(
+            "no draft model is set" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_dflash_bare_draft_name_resolves_to_local_path(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        # The drafter estimate charges a context ring per scheduler row.
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        assert load.call_args.args[0] == pool.get_entry("model-b").model_path
+        assert load.call_args.kwargs["quant_enabled"] is True
+        engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    def test_dflash_drafter_estimate_shrinks_only_a_draft_that_load_quantizes(
+        self, tmp_path
+    ):
+        pool = _make_pool()
+        (tmp_path / "model.safetensors").write_bytes(bytes(1_000_000))
+
+        def estimate(config, **fields):
+            (tmp_path / "config.json").write_text(json.dumps(config))
+            return pool._dflash_drafter_estimated_bytes(
+                str(tmp_path), ModelSettings(**fields)
+            )
+
+        full = estimate({}, dflash_draft_quant_enabled=False)
+        assert estimate({}) == full - 660_000
+        assert estimate({"quantization": {"bits": 4, "group_size": 64}}) == full
 
     @pytest.mark.asyncio
     async def test_runtime_settings_reload_rejected_while_leased(
@@ -1660,35 +1919,129 @@ class TestEnginePoolAsync:
         base_engine.stop.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_dflash_start_fallback_reuses_requested_variant_while_leased(
+    async def test_dflash_without_a_draft_uses_the_bundled_draft(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        """MiMo ships its DFlash draft in ``dflash/`` inside the checkpoint."""
+        pool = pool_with_mock_engines
+        pool._scheduler_config.max_num_seqs = 8
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "mimo_v2"
+        draft_path = small_mock_model_dir / "model-a" / "dflash"
+        draft_path.mkdir()
+        (draft_path / "config.json").write_text("{}")
+        (draft_path / "model.safetensors").touch()
+        engine = MagicMock()
+        engine.start = AsyncMock()
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+        ):
+            await pool.get_engine(
+                "model-a", runtime_settings=ModelSettings(dflash_enabled=True)
+            )
+
+        assert load.call_args.args[0] == str(draft_path)
+        engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+        assert entry.runtime_settings_signature == pool._engine_runtime_signature(
+            "model-a", ModelSettings(dflash_enabled=True)
+        )
+
+    def test_ernie55_draft_head_is_charged_with_mtp(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "ernie5_5_moe"
+        (small_mock_model_dir / "model-a" / "config.json").write_text(
+            json.dumps(
+                {
+                    "vocab_size": 201216,
+                    "hidden_size": 4096,
+                    "dspark_target_layer_ids": [40, 41, 42],
+                }
+            )
+        )
+        assert pool._entry_runtime_resident_size(
+            entry, ModelSettings(mtp_enabled=True)
+        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
+            437_846_016
+        )
+
+    @pytest.mark.asyncio
+    async def test_minimax_bundled_dspark_is_charged_and_takes_the_mtp_depth(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        pool = pool_with_mock_engines
+        pool._scheduler_config.max_num_seqs = 8
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "minimax_m3_vl"
+        draft_path = small_mock_model_dir / "model-a" / "dspark"
+        draft_path.mkdir()
+        text_config = {
+            "hidden_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "num_hidden_layers": 2,
+            "sliding_window": 32,
+            "dflash_config": {"target_layer_ids": [1, 3]},
+        }
+        (draft_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["DSparkMiniMaxDraftModel"],
+                    "text_config": text_config,
+                }
+            )
+        )
+        (draft_path / "model-dspark-00001.safetensors").write_bytes(b"0" * 1000)
+        settings = ModelSettings(mtp_enabled=True, mtp_adaptive_max_depth=3)
+        # Per window token: two layers' K/V, the projected row and two captures.
+        row_bytes = 32 * 2 * (2 * 2 * 2 * 16 + 64 + 2 * 64)
+        assert pool._entry_runtime_resident_size(
+            entry, settings
+        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
+            1000 + 8 * row_bytes
+        )
+
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.load_minimax_dspark_drafter") as load,
+        ):
+            await pool.get_engine("model-a", runtime_settings=settings)
+
+        assert load.call_args.args[0] == draft_path
+        assert load.call_args.args[2:] == (3, False)
+        engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_failure_reuses_requested_variant_while_leased(
         self, pool_with_mock_engines
     ):
-        """Identical DFlash requests must reuse a fail-soft fallback (#2406)."""
+        """Identical DFlash requests must reuse a fail-soft engine (#2406)."""
         from omlx.model_settings import ModelSettings
 
         pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
         settings = ModelSettings(
             dflash_enabled=True,
             dflash_draft_model="/draft",
         )
-
-        class DFlashEngine:
-            pass
-
-        dflash_engine = DFlashEngine()
-        dflash_engine.start = AsyncMock(side_effect=RuntimeError("draft load failed"))
-        dflash_engine.stop = AsyncMock()
-
-        fallback_engine = MagicMock()
-        fallback_engine.start = AsyncMock()
-        fallback_engine.stop = AsyncMock()
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.stop = AsyncMock()
 
         with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
             patch(
-                "omlx.engine.dflash.DFlashEngine",
-                return_value=dflash_engine,
-            ),
-            patch("omlx.engine_pool.BatchedEngine", return_value=fallback_engine),
+                "omlx.engine_pool.load_dflash_drafter",
+                side_effect=RuntimeError("draft load failed"),
+            ) as load,
         ):
             first = await pool.get_engine(
                 "model-a",
@@ -1702,16 +2055,19 @@ class TestEnginePoolAsync:
             )
 
         entry = pool.get_entry("model-a")
-        assert first is fallback_engine
-        assert second is fallback_engine
+        assert first is engine
+        assert second is engine
         assert entry.in_use == 2
         assert entry.runtime_settings_signature == pool._engine_runtime_signature(
             "model-a", settings
         )
-        dflash_engine.start.assert_awaited_once()
-        dflash_engine.stop.assert_awaited_once()
-        fallback_engine.start.assert_awaited_once()
-        fallback_engine.stop.assert_not_awaited()
+        load.assert_called_once()
+        engine.start.assert_awaited_once()
+        engine.set_dflash_drafter.assert_not_called()
+        engine.stop.assert_not_awaited()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "DFlash is off because its draft model failed to load: draft load failed"
+        )
 
     @pytest.mark.asyncio
     async def test_vlm_mtp_fallback_reuses_requested_variant_while_leased(
@@ -1741,7 +2097,7 @@ class TestEnginePoolAsync:
             patch("omlx.engine_pool.BatchedEngine", return_value=fallback_engine),
             patch(
                 "omlx.speculative.vlm_mtp.load_vlm_mtp_drafter",
-                return_value=None,
+                side_effect=ValueError("not an MTP drafter"),
             ),
         ):
             first = await pool.get_engine(
@@ -1765,6 +2121,9 @@ class TestEnginePoolAsync:
         fallback_engine.start.assert_awaited_once()
         fallback_engine.stop.assert_not_awaited()
         fallback_engine.set_vlm_mtp_drafter.assert_not_called()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "VLM MTP is off because its draft model failed to load: not an MTP drafter"
+        )
 
     @pytest.mark.asyncio
     async def test_runtime_sampling_only_profile_reuses_loaded_engine(
@@ -1793,7 +2152,7 @@ class TestEnginePoolAsync:
         assert second is base_engine
         base_engine.stop.assert_not_awaited()
 
-    def test_oq_a8_forces_a_separate_engine(self, pool_with_mock_engines):
+    def test_oq_a8_forces_a_separate_engine(self, pool_with_mock_engines, monkeypatch):
         """The patch replaces MLP.__call__ process-wide, registers process-wide
         projection backends, and caches a plan on every module it classifies;
         none of that can be undone in place, so a change here has to land on a
@@ -1801,23 +2160,56 @@ class TestEnginePoolAsync:
         from omlx.model_settings import ModelSettings
 
         pool = pool_with_mock_engines
-        off = ModelSettings(qwen35_oq_a8_enabled=False)
-        on = ModelSettings(qwen35_oq_a8_enabled=True)
-        other_floor = ModelSettings(
-            qwen35_oq_a8_enabled=True, qwen35_oq_a8_min_tokens=1024
-        )
+        off = ModelSettings(a8_prefill_enabled=False)
+        on = ModelSettings(a8_prefill_enabled=True)
+        other_floor = ModelSettings(a8_prefill_enabled=True, a8_prefill_min_tokens=1024)
 
         sig = lambda s: pool._engine_runtime_signature("model-a", s)  # noqa: E731
+        monkeypatch.setattr(
+            engine_pool_module.quant_fast, "oq_a8_available", lambda: True
+        )
         assert sig(off) != sig(on)
         assert sig(on) != sig(other_floor)
+        # Without INT8 tensor units only a Prefill Accelerator Mac uses it.
+        monkeypatch.setattr(
+            engine_pool_module.quant_fast, "oq_a8_available", lambda: False
+        )
+        assert sig(off) == sig(on)
+        # DeepSeek V4.1 tensor-parallel ranks load A8 by their own hardware.
+        tensor = SimpleNamespace(tensor_parallel_size=2)
+        monkeypatch.setattr(
+            pool, "_distributed_deployment_for_entry", lambda entry: tensor
+        )
+        assert sig(off) == sig(on)
+        pool._entries["model-a"].config_model_type = "deepseek_v41"
+        assert sig(off) != sig(on)
+
+    def test_oq_a8_toggle_changes_qwen4_exp_signature(
+        self, pool_with_mock_engines, monkeypatch
+    ):
+        """Flash-Next reloads on the same toggle, so routed-expert tags never
+        outlive an OFF request (OFF -> ON -> OFF -> ON each get a new engine)."""
+        from omlx.model_settings import ModelSettings
+
+        pool = pool_with_mock_engines
+        pool._entries["model-a"].config_model_type = "qwen4_exp"
+        monkeypatch.setattr(
+            engine_pool_module.quant_fast, "oq_a8_available", lambda: True
+        )
+        sig = lambda enabled: pool._engine_runtime_signature(  # noqa: E731
+            "model-a", ModelSettings(a8_prefill_enabled=enabled)
+        )
+        assert sig(False) != sig(True)
+        assert sig(True) == sig(True)
+        assert sig(False) == sig(False)
 
     def test_oq_a8_tuning_is_ignored_while_disabled(self, pool_with_mock_engines):
         """A stale floor on a disabled feature must not split the engine."""
         from omlx.model_settings import ModelSettings
 
         pool = pool_with_mock_engines
-        a = ModelSettings(qwen35_oq_a8_enabled=False, qwen35_oq_a8_min_tokens=512)
-        b = ModelSettings(qwen35_oq_a8_enabled=False, qwen35_oq_a8_min_tokens=2048)
+        a = ModelSettings(a8_prefill_enabled=False, a8_prefill_min_tokens=512)
+        b = ModelSettings(a8_prefill_enabled=False, a8_prefill_min_tokens=2048)
         assert pool._engine_runtime_signature(
             "model-a", a
         ) == pool._engine_runtime_signature("model-a", b)
@@ -1910,6 +2302,59 @@ class TestEnginePoolAsync:
         assert second is base_engine
         profile_engine.stop.assert_awaited_once()
 
+    def test_k2_ane_prefill_keeps_specprefill_in_the_signature(
+        self, pool_with_mock_engines
+    ):
+        """The reload is what rejects this combination."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "k2_horizon"
+
+        def signature(**specprefill):
+            settings = ModelSettings(qwen35_ane_prefill_enabled=True, **specprefill)
+            return pool._engine_runtime_signature("model-a", settings)
+
+        assert signature() != signature(
+            specprefill_enabled=True, specprefill_draft_model="/draft"
+        )
+
+    @pytest.mark.asyncio
+    async def test_specprefill_draft_attaches_without_reload(
+        self, pool_with_mock_engines
+    ):
+        """An alias adds its draft to a busy engine, which then serves both."""
+        pool = pool_with_mock_engines
+        pool._settings_manager = MagicMock()
+        pool._settings_manager.get_settings.return_value = ModelSettings()
+        alias, other_draft = (
+            ModelSettings(specprefill_enabled=True, specprefill_draft_model=draft)
+            for draft in ("/draft", "/other")
+        )
+        engine = MagicMock(specprefill_draft_path=None)
+        engine.start = AsyncMock()
+        engine.stop = AsyncMock()
+
+        def attach(engine, draft_path):
+            assert pool.get_entry("model-a").in_use == 2
+            engine.specprefill_draft_path = draft_path
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(
+                "omlx.engine_pool.attach_specprefill_draft", side_effect=attach
+            ) as attach_mock,
+        ):
+            await pool.get_engine("model-a", _lease=True)
+            for settings in (alias, None, alias):
+                served = await pool.get_engine("model-a", runtime_settings=settings)
+                assert served is engine
+            with pytest.raises(ModelBusyError):
+                await pool.get_engine("model-a", runtime_settings=other_draft)
+
+        attach_mock.assert_called_once_with(engine, "/draft")
+        engine.start.assert_awaited_once()
+        engine.stop.assert_not_awaited()
+        assert pool.get_entry("model-a").in_use == 1
+
     @pytest.mark.asyncio
     async def test_embedding_engine_receives_scheduler_config(self, tmp_path):
         """Embedding chunk sizing should come from the shared scheduler config."""
@@ -1948,6 +2393,9 @@ class TestEnginePoolAsync:
             model_name=str(model_path),
             trust_remote_code=False,
             scheduler_config=scheduler_config,
+            audio_enabled=False,
+            audio_max_seconds=None,
+            transformers=False,
         )
 
     @pytest.mark.asyncio
@@ -1976,6 +2424,49 @@ class TestEnginePoolAsync:
 
         assert engine is mock_engine
         MockEmbeddingEngine.assert_called_once_with(
+            model_name=str(model_path),
+            trust_remote_code=False,
+            scheduler_config=pool._scheduler_config,
+            audio_enabled=False,
+            audio_max_seconds=None,
+            transformers=False,
+        )
+
+    @pytest.mark.asyncio
+    async def test_decision_engine_ignores_saved_dflash_settings(self, tmp_path):
+        """A checkpoint once served as a VLM may keep DFlash settings; a decision
+        load must still build the decision engine."""
+        from omlx.model_settings import ModelSettings
+
+        model_path = tmp_path / "clef"
+        model_path.mkdir()
+        (model_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool._settings_manager = MagicMock()
+        pool._settings_manager.get_settings.return_value = ModelSettings(
+            dflash_enabled=True, dflash_draft_model="draft"
+        )
+        pool._entries["clef"] = EngineEntry(
+            model_id="clef",
+            model_path=str(model_path),
+            model_type="decision",
+            engine_type="decision",
+            estimated_size=1024,
+        )
+        mock_engine = MagicMock()
+        mock_engine.start = AsyncMock()
+
+        with (
+            patch(
+                "omlx.engine_pool.DecisionEngine", return_value=mock_engine
+            ) as MockDecisionEngine,
+            patch("omlx.engine_pool.load_dflash_drafter") as load_drafter,
+        ):
+            engine = await pool.get_engine("clef")
+
+        assert engine is mock_engine
+        load_drafter.assert_not_called()
+        MockDecisionEngine.assert_called_once_with(
             model_name=str(model_path),
             trust_remote_code=False,
             scheduler_config=pool._scheduler_config,
@@ -2037,11 +2528,6 @@ class TestEnginePoolAsync:
             scheduler_config=SchedulerConfig(max_num_seqs=1, completion_batch_size=1)
         )
         batched, scheduler = self._engine_with_scheduler(executor, prefill_batch_size=6)
-        fallback, fallback_scheduler = self._engine_with_scheduler(executor)
-        dflash_config = SchedulerConfig(max_num_seqs=1, completion_batch_size=1)
-        dflash = SimpleNamespace(
-            _scheduler_config=dflash_config, _fallback_engine=fallback
-        )
         stopping, stopping_scheduler = self._engine_with_scheduler(stopped)
         cluster_config = SchedulerConfig(max_num_seqs=1, completion_batch_size=1)
         cluster = SimpleNamespace(
@@ -2050,7 +2536,6 @@ class TestEnginePoolAsync:
         )
         for model_id, engine in (
             ("batched", batched),
-            ("dflash", dflash),
             ("stopping", stopping),
             ("cluster", cluster),
         ):
@@ -2062,14 +2547,11 @@ class TestEnginePoolAsync:
         for config in (
             pool._scheduler_config,
             scheduler.config,
-            dflash_config,
-            fallback_scheduler.config,
             stopping_scheduler.config,
         ):
             assert (config.max_num_seqs, config.completion_batch_size) == (4, 4)
         # The generator cap keeps the BatchGenerator floor of prefill rows.
         assert scheduler.batch_generator.completion_batch_size == 6
-        assert fallback_scheduler.batch_generator.completion_batch_size == 4
         assert (cluster_config.max_num_seqs, cluster_config.completion_batch_size) == (
             1,
             1,
@@ -2644,9 +3126,10 @@ class TestEnginePoolPrefillEviction:
 
     @staticmethod
     def _reclaim_scheduler(reclaim_fn) -> MagicMock:
-        """Scheduler stub exposing only the reclaim helper the pool calls."""
+        """Scheduler stub for the helpers the pool calls; no MoE offload."""
         scheduler = MagicMock()
         scheduler._reclaim_prefill_headroom = MagicMock(side_effect=reclaim_fn)
+        scheduler.release_moe_offload_slots = MagicMock(return_value=0)
         return scheduler
 
     @pytest.mark.asyncio
@@ -2723,6 +3206,93 @@ class TestEnginePoolPrefillEviction:
 
         assert evicted is False
         pool._unload_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("case", "reason", "phys_gb", "pool_gb", "releases", "unloaded_expected"),
+        [
+            ("held", "prefill_preflight", 50, 0, True, []),
+            ("route", "prefill_preflight", 50, 0, False, ["idle-a"]),
+            ("throttle", "adaptive_prefill_throttle", 50, 0, False, ["idle-a"]),
+            ("pool", "prefill_preflight", 48, 8, False, []),
+        ],
+    )
+    async def test_prefill_eviction_hot_cache_rung(
+        self, case, reason, phys_gb, pool_gb, releases, unloaded_expected
+    ):
+        """Hot cache gives way before idle models, but only after the free
+        pool and only when the request would otherwise be rejected and its
+        prefix blocks are protected (#4213)."""
+        gb = 1024**3
+        hot = [10 * gb]
+        phys = [phys_gb * gb]
+        pool = [pool_gb * gb]
+
+        async def release(reserved_bytes):
+            hot[0] -= 6 * gb
+            phys[0] -= 6 * gb
+            return 6 * gb
+
+        def reclaim():
+            phys[0] -= pool[0]
+            pool[0] = 0
+
+        class _Budget:
+            @property
+            def total_bytes(self):
+                return hot[0]
+
+        scheduler = self._reclaim_scheduler(reclaim)
+        scheduler.requests = {} if case == "route" else {"req-1": object()}
+        scheduler._hot_cache_limit_factor = MagicMock(return_value=0.9)
+        scheduler._prefill_speed_priority = False
+        release_mock = AsyncMock(side_effect=release)
+        unloaded = []
+
+        async def fake_unload(model_id):
+            unloaded.append(model_id)
+            pool_obj._entries[model_id].engine = None
+            phys[0] -= 20 * gb
+
+        req = PrefillEvictionRequest(
+            request_id="req-1",
+            model_id="target",
+            current_bytes=40 * gb,
+            target_cap_bytes=45 * gb,
+            predicted_transient_bytes=10 * gb,
+            requested_tokens=2048,
+            reason=reason,
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            pool_obj = _make_pool(ceiling=0)
+            pool_obj._entries = {
+                "idle-a": self._entry("idle-a", 20 * gb),
+                "target": self._entry(
+                    "target", 25 * gb, scheduler=scheduler, executor=executor
+                ),
+            }
+            pool_obj._current_model_memory = 30 * gb
+            pool_obj._scheduler_config.hot_cache_budget = _Budget()
+            pool_obj._process_memory_enforcer = SimpleNamespace(
+                release_hot_cache_for_prefill=release_mock
+            )
+            pool_obj._unload_engine = fake_unload
+            with (
+                patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+                patch(
+                    "omlx.engine_pool.mx.get_cache_memory", side_effect=lambda: pool[0]
+                ),
+                patch("omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]),
+            ):
+                admitted = await pool_obj._evict_idle_lru_for_prefill("target", req)
+
+        assert admitted is True
+        if releases:
+            # Usage is 50 - 10 hot = 40GB, 5GB short of the 45GB target.
+            release_mock.assert_awaited_once_with(int(5 * gb / 0.9) + 1)
+        else:
+            release_mock.assert_not_awaited()
+        assert unloaded == unloaded_expected
 
     @pytest.mark.asyncio
     async def test_prefill_reclaims_pooled_buffers_when_no_idle_victim(self):
@@ -2877,6 +3447,142 @@ class TestEnginePoolPrefillEviction:
         scheduler._reclaim_prefill_headroom.assert_called_once()
         assert released_on == [target_model]
         pool._unload_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_prefill_releases_offload_slots_before_hot_cache_and_models(self):
+        """Offload slots go right after the pooled reclaim, on the engine
+        thread, and their bytes leave the admitted size; the hot cache, idle
+        models and ANE banks stay."""
+        gb = 1024**3
+        phys = [52 * gb]
+        pool = [2 * gb]
+        threads = []
+
+        def reclaim():
+            phys[0] -= pool[0]
+            pool[0] = 0
+
+        def release_slots(request_id, need_bytes):
+            threads.append(threading.current_thread())
+            phys[0] = 33 * gb
+            return 16 * gb
+
+        scheduler = self._reclaim_scheduler(reclaim)
+        scheduler.release_moe_offload_slots = MagicMock(side_effect=release_slots)
+        scheduler.requests = {"req-1": object()}
+        scheduler._hot_cache_limit_factor = MagicMock(return_value=0.9)
+        scheduler._prefill_speed_priority = False
+        release_hot_cache = AsyncMock(return_value=4 * gb)
+
+        async def unload(model_id):
+            pool_obj._entries[model_id].engine = None
+        req = PrefillEvictionRequest(
+            request_id="req-1",
+            model_id="target",
+            current_bytes=48 * gb,
+            target_cap_bytes=40 * gb,
+            predicted_transient_bytes=10 * gb,
+            requested_tokens=8192,
+            reason="prefill_preflight",
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            pool_obj = _make_pool(ceiling=0)
+            pool_obj._entries = {
+                "idle-a": self._entry("idle-a", 20 * gb),
+                "target": self._entry(
+                    "target", 25 * gb, scheduler=scheduler, executor=executor
+                ),
+            }
+            # The admitted size counts the slots; without them it is 29GB.
+            pool_obj._current_model_memory = 45 * gb
+            pool_obj._scheduler_config.hot_cache_budget = SimpleNamespace(
+                total_bytes=4 * gb
+            )
+            pool_obj._process_memory_enforcer = SimpleNamespace(
+                release_hot_cache_for_prefill=release_hot_cache
+            )
+            pool_obj._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+            pool_obj._unload_engine = AsyncMock(side_effect=unload)
+            with (
+                patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+                patch(
+                    "omlx.engine_pool.mx.get_cache_memory", side_effect=lambda: pool[0]
+                ),
+                patch(
+                    "omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]
+                ),
+            ):
+                admitted = await pool_obj._evict_idle_lru_for_prefill("target", req)
+
+        assert admitted is True
+        scheduler._reclaim_prefill_headroom.assert_called_once()
+        # The shortfall after the reclaim: 46GB footprint + 10GB - 40GB.
+        scheduler.release_moe_offload_slots.assert_called_once_with("req-1", 16 * gb)
+        assert threads and threads[0] is not threading.current_thread()
+        release_hot_cache.assert_not_awaited()
+        pool_obj._unload_engine.assert_not_awaited()
+        pool_obj._release_ane_prefill_for_headroom.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("steps_left", [3, 1])
+    async def test_offload_slot_release_repeats_until_the_prefill_step_fits(
+        self, steps_left
+    ):
+        """The slot rung repeats on the shortfall left, then the hot cache is next."""
+        gb = 1024**3
+        phys = [52 * gb]
+        needs = []
+
+        def release_slots(request_id, need_bytes):
+            needs.append(need_bytes)
+            if len(needs) > steps_left:
+                return 0  # at the floor
+            phys[0] -= 4 * gb
+            return 4 * gb
+
+        scheduler = self._reclaim_scheduler(lambda: None)
+        scheduler.release_moe_offload_slots = MagicMock(side_effect=release_slots)
+        scheduler.requests = {"req-1": object()}
+        scheduler._hot_cache_limit_factor = MagicMock(return_value=1.0)
+        scheduler._prefill_speed_priority = False
+        release_hot_cache = AsyncMock(return_value=8 * gb)
+        req = PrefillEvictionRequest(
+            request_id="req-1",
+            model_id="target",
+            current_bytes=52 * gb,
+            target_cap_bytes=50 * gb,
+            predicted_transient_bytes=10 * gb,
+            requested_tokens=8192,
+            reason="prefill_preflight",
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            pool_obj = _make_pool(ceiling=0)
+            pool_obj._entries = {
+                "target": self._entry(
+                    "target", 40 * gb, scheduler=scheduler, executor=executor
+                ),
+            }
+            pool_obj._current_model_memory = 40 * gb
+            pool_obj._process_memory_enforcer = SimpleNamespace(
+                release_hot_cache_for_prefill=release_hot_cache
+            )
+            pool_obj._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+            with (
+                patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+                patch("omlx.engine_pool.mx.get_cache_memory", return_value=0),
+                patch(
+                    "omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]
+                ),
+            ):
+                admitted = await pool_obj._evict_idle_lru_for_prefill("target", req)
+
+        assert admitted is True
+        if steps_left == 3:  # 12GB short: three 4GB steps, then it fits
+            assert needs == [12 * gb, 8 * gb, 4 * gb]
+            release_hot_cache.assert_not_awaited()
+        else:  # one step, then the floor: the hot cache covers the rest
+            assert needs == [12 * gb, 8 * gb]
+            release_hot_cache.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_recurring_headroom_pressure_escalates_to_bank_release(self):
@@ -3212,6 +3918,59 @@ class TestEnginePoolStatusIsLoading:
             assert model["is_loading"] is False
 
 
+class TestSingleModelMode:
+    @pytest.fixture
+    def pool(self, small_mock_model_dir):
+        pool = _make_pool()
+        pool.discover_models(str(small_mock_model_dir))
+        pool.single_model_mode = True
+        return pool
+
+    @staticmethod
+    def _engine_factory():
+        engines = {}
+
+        def create_engine(*args, **kwargs):
+            name = str(kwargs.get("model_name", args[0] if args else ""))
+            engine = MagicMock()
+            engine.start = AsyncMock()
+            engine.stop = AsyncMock()
+            engine.has_active_requests.return_value = False
+            engines["model-a" if "model-a" in name else "model-b"] = engine
+            return engine
+
+        return engines, create_engine
+
+    @pytest.mark.asyncio
+    async def test_unloads_idle_model_before_loading_another(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_awaited_once()
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    async def test_busy_model_unloads_after_it_finishes(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            engines["model-a"].has_active_requests.return_value = True
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_not_awaited()
+        assert pool.get_loaded_model_ids() == ["model-a", "model-b"]
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value.ttl_seconds = None
+        engines["model-a"].has_active_requests.return_value = False
+        expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert expired == ["model-a"]
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+
 class TestEnginePoolTTL:
     """Tests for TTL expiration checking."""
 
@@ -3390,14 +4149,17 @@ class TestHasActiveRequests:
 
         engine = DummyEngine()
         assert engine.has_active_requests() is False
+        assert engine.active_request_count() == 0
 
         with engine._active_lock:
             engine._active_count += 1
         assert engine.has_active_requests() is True
+        assert engine.active_request_count() == 1
 
         with engine._active_lock:
             engine._active_count -= 1
         assert engine.has_active_requests() is False
+        assert engine.active_request_count() == 0
 
     def test_batched_engine_has_active_requests(self):
         """Test BatchedEngine.has_active_requests() via _output_collectors."""
@@ -3406,6 +4168,7 @@ class TestHasActiveRequests:
         engine = BatchedEngine.__new__(BatchedEngine)
         engine._engine = None
         assert engine.has_active_requests() is False
+        assert engine.active_request_count() == 0
 
         # Simulate engine with active collectors
         mock_engine_core = MagicMock()
@@ -3414,10 +4177,15 @@ class TestHasActiveRequests:
         mock_engine_core.engine = mock_inner
         engine._engine = mock_engine_core
         assert engine.has_active_requests() is True
+        assert engine.active_request_count() == 1
+
+        mock_inner._output_collectors = {"req1": MagicMock(), "req2": MagicMock()}
+        assert engine.active_request_count() == 2
 
         # Empty collectors
         mock_inner._output_collectors = {}
         assert engine.has_active_requests() is False
+        assert engine.active_request_count() == 0
 
     def test_vlm_engine_has_active_requests(self):
         """Test VLMBatchedEngine.has_active_requests() via _output_collectors."""
@@ -3426,6 +4194,7 @@ class TestHasActiveRequests:
         engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
         engine._engine = None
         assert engine.has_active_requests() is False
+        assert engine.active_request_count() == 0
 
         mock_engine_core = MagicMock()
         mock_inner = MagicMock()
@@ -3433,6 +4202,7 @@ class TestHasActiveRequests:
         mock_engine_core.engine = mock_inner
         engine._engine = mock_engine_core
         assert engine.has_active_requests() is True
+        assert engine.active_request_count() == 1
 
 
 class TestResolveModelId:
@@ -3446,35 +4216,25 @@ class TestResolveModelId:
         result = pool.resolve_model_id("model-a", settings_manager=None)
         assert result == "model-a"
 
-    def test_alias_match(self, small_mock_model_dir):
+    def test_alias_match(self, small_mock_model_dir, tmp_path):
         """Test alias resolution returns real model_id."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings(model_alias="gpt-4"))
+        settings_manager.set_settings("model-b", ModelSettings())
 
         result = pool.resolve_model_id("gpt-4", settings_manager)
         assert result == "model-a"
 
-    def test_no_match_returns_original(self, small_mock_model_dir):
+    def test_no_match_returns_original(self, small_mock_model_dir, tmp_path):
         """Test unresolved name returns original string."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings())
 
         result = pool.resolve_model_id("nonexistent", settings_manager)
         assert result == "nonexistent"
@@ -3487,19 +4247,14 @@ class TestResolveModelId:
         result = pool.resolve_model_id("some-alias", settings_manager=None)
         assert result == "some-alias"
 
-    def test_provider_prefix_alias_match(self, small_mock_model_dir):
+    def test_provider_prefix_alias_match(self, small_mock_model_dir, tmp_path):
         """Test alias resolution with provider prefix (e.g. omlx/alias)."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings(model_alias="gpt-4"))
+        settings_manager.set_settings("model-b", ModelSettings())
 
         result = pool.resolve_model_id("omlx/gpt-4", settings_manager)
         assert result == "model-a"
@@ -3512,18 +4267,13 @@ class TestResolveModelId:
         result = pool.resolve_model_id("provider/model-a", settings_manager=None)
         assert result == "model-a"
 
-    def test_provider_prefix_no_match(self, small_mock_model_dir):
+    def test_provider_prefix_no_match(self, small_mock_model_dir, tmp_path):
         """Test prefix strip still returns original when no match found."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings())
 
         result = pool.resolve_model_id("omlx/nonexistent", settings_manager)
         assert result == "omlx/nonexistent"
@@ -3543,6 +4293,29 @@ class TestResolveModelId:
 
         result = pool.resolve_model_id("omlx/MODEL-B", settings_manager=None)
         assert result == "model-b"
+
+    def test_claude_tier_alias_never_shadows_models_or_aliases(
+        self, small_mock_model_dir, tmp_path
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings(
+            "model-a", ModelSettings(model_alias="claude-haiku")
+        )
+        tiers = {
+            "claude-sonnet": "model-b",
+            "claude-haiku": "model-b",
+            "model-a": "model-b",
+        }
+
+        def resolve(name):
+            return pool.resolve_model_id(name, settings_manager, tiers)
+
+        assert resolve("claude-sonnet") == "model-b"
+        assert resolve("omlx/claude-sonnet") == "model-b"
+        assert resolve("claude-haiku") == "model-a"
+        assert resolve("model-a") == "model-a"
 
 class TestMemorySettleBarrier:
     """Tests for memory settle barrier in _unload_engine()."""
@@ -3644,6 +4417,66 @@ class TestMemorySettleBarrier:
         assert "Settle barrier timed out" not in caplog.text
         assert mock_mx.get_active_memory.call_count == 2
         assert not any(call.args == (0.1,) for call in sleep.call_args_list)
+
+    @pytest.mark.asyncio
+    async def test_settle_bails_when_freed_plateaus_short(
+        self, pool_with_loaded_model, caplog
+    ):
+        """A non-zero plateau short of the bar ends the barrier (#2757)."""
+        pool = pool_with_loaded_model
+        # Need >= 3GB freed; 0.6GB is freed and then stays flat.
+        freed_short = 10 * 1024**3 - int(0.6 * 1024**3)
+        sleep_calls = []
+
+        async def mock_sleep(duration):
+            sleep_calls.append(duration)
+
+        with (
+            caplog.at_level(logging.INFO),
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("asyncio.sleep", side_effect=mock_sleep),
+        ):
+            mock_mx.get_active_memory = MagicMock(
+                side_effect=[10 * 1024**3] + [freed_short] * 12
+            )
+            mock_mx.synchronize = MagicMock()
+            mock_mx.clear_cache = MagicMock()
+
+            await pool._unload_engine("model-a")
+
+        assert "stalled at" in caplog.text
+        assert "Settle barrier timed out" not in caplog.text
+        # Pre-unload sample + 2 settle rounds, and no emergency reclaim.
+        assert mock_mx.get_active_memory.call_count == 3
+        assert 1.0 not in sleep_calls
+        assert pool._current_model_memory == 0
+        assert pool._entries["model-a"].engine is None
+
+    @pytest.mark.asyncio
+    async def test_settle_keeps_waiting_while_footprint_pending(
+        self, pool_with_loaded_model
+    ):
+        """A plateau does not end the barrier while the footprint lags."""
+        pool = pool_with_loaded_model
+        freed_short = 10 * 1024**3 - int(0.6 * 1024**3)
+
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_phys_footprint", return_value=50 * 1024**3),
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_mx.get_active_memory = MagicMock(
+                side_effect=[10 * 1024**3] + [freed_short] * 12
+            )
+            mock_mx.synchronize = MagicMock()
+            mock_mx.clear_cache = MagicMock()
+
+            await pool._unload_engine("model-a")
+
+        # Pre-unload + 10 settle rounds + the emergency reclaim's own check.
+        assert mock_mx.get_active_memory.call_count == 12
 
     @pytest.mark.asyncio
     async def test_settle_takes_multiple_rounds(self, pool_with_loaded_model):
@@ -4056,6 +4889,62 @@ class TestMemorySettleBarrier:
         entry_b.in_use = 1
         assert pool._other_entries_serving("model-a") is True
 
+    @pytest.mark.asyncio
+    async def test_unload_survives_metal_command_buffer_error(
+        self, pool_with_loaded_model
+    ):
+        """A pending Metal error at unload must not leak the memory accounting."""
+        pool = pool_with_loaded_model
+        est_size = pool._entries["model-a"].estimated_size  # 5GB
+        initial_memory = pool._current_model_memory
+        oom_error = RuntimeError(
+            "[METAL] Command buffer execution failed: Insufficient Memory "
+            "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+        )
+
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_mx.get_active_memory = MagicMock(
+                side_effect=[10 * 1024**3, 5 * 1024**3]
+            )
+            mock_mx.synchronize = MagicMock(side_effect=[oom_error, None])
+            mock_mx.clear_cache = MagicMock()
+
+            await pool._unload_engine("model-a")
+
+        assert pool._entries["model-a"].engine is None
+        assert pool._current_model_memory == initial_memory - est_size
+
+    @pytest.mark.asyncio
+    async def test_unload_exits_on_submissions_ignored(self, pool_with_loaded_model):
+        """SubmissionsIgnored at unload exits instead of retrying."""
+        pool = pool_with_loaded_model
+        sub_ignored = RuntimeError(
+            "[METAL] Command buffer execution failed: GPU submissions ignored "
+            "(00000008:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)"
+        )
+
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            patch("omlx.utils.fatal.fatal_exit", side_effect=SystemExit) as fatal_exit,
+        ):
+            mock_mx.get_active_memory = MagicMock(return_value=0)
+            mock_mx.synchronize = MagicMock(side_effect=[sub_ignored])
+            mock_mx.clear_cache = MagicMock()
+
+            with pytest.raises(SystemExit):
+                await pool._stop_and_unload_engine("model-a")
+
+        fatal_exit.assert_called_once()
+        assert str(sub_ignored) in str(fatal_exit.call_args.args[0])
+
 
 class TestEnginePoolInUseLease:
     """Tests for the acquire-vs-use in-use lease (#1667).
@@ -4154,13 +5043,38 @@ class TestEnginePoolInUseLease:
         entry.in_use = 1
         pool._entries = {"leased": entry}
 
-        await pool.release_engine("leased")
+        with patch("time.time", return_value=700.0):
+            await pool.release_engine("leased")
         assert entry.in_use == 0
+        assert entry.last_access == 700.0
         # Extra release is a no-op (floor at 0), not a negative count.
-        await pool.release_engine("leased")
+        with patch("time.time", return_value=705.0):
+            await pool.release_engine("leased")
         assert entry.in_use == 0
+        assert entry.last_access == 700.0
         # Unknown model id is a harmless no-op.
         await pool.release_engine("nope")
+
+    @pytest.mark.asyncio
+    async def test_release_starts_idle_ttl_at_completion(self):
+        """A request longer than the TTL still gets the full TTL after it ends."""
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("leased", last_access=100.0)
+        entry.in_use = 1
+        pool._entries = {"leased": entry}
+        pool._unload_engine = AsyncMock()
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value = SimpleNamespace(ttl_seconds=60)
+
+        with patch("time.time", return_value=700.0):
+            await pool.release_engine("leased")
+        with patch("time.time", return_value=701.0):
+            assert await pool.check_ttl_expirations(settings_manager) == []
+        pool._unload_engine.assert_not_awaited()
+
+        with patch("time.time", return_value=761.0):
+            assert await pool.check_ttl_expirations(settings_manager) == ["leased"]
+        pool._unload_engine.assert_awaited_once_with("leased")
 
     @pytest.mark.asyncio
     async def test_release_engine_survives_caller_cancellation_while_lock_waits(self):
@@ -4187,9 +5101,11 @@ class TestEnginePoolInUseLease:
         finally:
             pool._lock.release()
 
-        await pool._drain_lease_release_tasks()
+        with patch("time.time", return_value=700.0):
+            await pool._drain_lease_release_tasks()
 
         assert entry.in_use == 0
+        assert entry.last_access == 700.0
         assert pool._lease_release_tasks == set()
         assert pool._find_lru_victim() == "leased"
 
@@ -4223,9 +5139,11 @@ class TestEnginePoolInUseLease:
         pool._entries = {"leased": entry}
         pool._unload_engine = AsyncMock()
 
-        await pool.release_engine("leased")
+        with patch("time.time", return_value=700.0):
+            await pool.release_engine("leased")
 
         assert entry.in_use == 0
+        assert entry.last_access == 700.0
         assert entry.pending_unload_reason == "hard memory pressure"
         assert entry.abort_requested is True
         pool._unload_engine.assert_not_awaited()
@@ -4295,6 +5213,37 @@ class TestEnginePoolInUseLease:
         assert entry.engine.abort_all_requests.await_count == 0
 
     @pytest.mark.asyncio
+    async def test_immediate_unload_fails_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("model-a")
+        entry.engine = BatchedEngine("model-a")
+        pool._entries = {"model-a": entry}
+        with (
+            patch("omlx.engine_core.get_registry") as registry,
+            patch("omlx.engine_pool.mx") as pool_mx,
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            registry.return_value.acquire.return_value = True
+            pool_mx.get_active_memory.return_value = 0
+            entry.engine._engine = AsyncEngineCore(mock_model, mock_tokenizer)
+            core = entry.engine._engine.engine
+            await core.start()
+            core.scheduler.has_requests = lambda: False
+            request_id = await core.add_request(prompt="Hello")
+
+            async def consume():
+                async for _ in core.stream_outputs(request_id):
+                    pass
+
+            consumer = asyncio.create_task(consume())
+            await pool._stop_and_unload_engine("model-a")
+
+            with pytest.raises(RequestAbortedError, match="being unloaded"):
+                await asyncio.wait_for(consumer, timeout=5)
+
+    @pytest.mark.asyncio
     async def test_unload_without_abort_waits_for_lease_release(self):
         """Settings reloads let leased work finish before teardown (#3961)."""
         pool = _make_pool(ceiling=0)
@@ -4327,7 +5276,7 @@ class TestEnginePoolInUseLease:
         entry = self._loaded_entry("model-a")
         entry.pending_unload_reason = "settings changed"
         pool._entries = {"model-a": entry}
-        pool._unloading_models.add("model-a")
+        pool._unloading_models["model-a"] = MagicMock()
         pool._unload_engine = AsyncMock()
 
         async with pool._lock:
@@ -4640,7 +5589,10 @@ class TestLoadRefusalNamesBindingCeiling:
             tier="safe",
         )
 
-        with pytest.raises(ModelTooLargeError) as exc_info:
+        with (
+            patch("omlx.engine_pool._ADMISSION_CEILING_RECHECK_S", 0),
+            pytest.raises(ModelTooLargeError) as exc_info,
+        ):
             asyncio.run(pool.get_engine("model-a"))
 
         message = str(exc_info.value)
@@ -4704,6 +5656,7 @@ class TestLoadRefusalNamesBindingCeiling:
         mock_engine.start = AsyncMock()
 
         with (
+            patch("omlx.engine_pool._ADMISSION_CEILING_RECHECK_S", 0),
             patch("omlx.engine_pool.BatchedEngine", return_value=mock_engine),
             patch("omlx.engine_pool.get_phys_footprint", return_value=2000),
             patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
@@ -5015,7 +5968,7 @@ async def test_loaded_model_acquire_and_release_bypass_unrelated_unload_lock():
     pool = _make_pool(ceiling=0)
     entry = TestEnginePoolInUseLease._loaded_entry("ready")
     pool._entries = {"ready": entry}
-    pool._unloading_models.add("other")
+    pool._unloading_models["other"] = MagicMock()
     async with pool._lock:
         engine = await asyncio.wait_for(pool.get_engine("ready", _lease=True), 0.2)
         assert engine is entry.engine
@@ -5029,7 +5982,7 @@ async def test_unloading_model_cannot_use_loaded_fast_path():
     pool = _make_pool(ceiling=0)
     entry = TestEnginePoolInUseLease._loaded_entry("closing")
     pool._entries = {"closing": entry}
-    pool._unloading_models.add("closing")
+    pool._unloading_models["closing"] = MagicMock()
     assert pool._acquire_loaded_engine("closing", False, True, None) is None
     assert entry.in_use == 0
 
@@ -5038,9 +5991,11 @@ async def test_unloading_model_cannot_use_loaded_fast_path():
 async def test_unload_marker_exists_before_stop_yields_and_clears_on_error():
     pool = _make_pool(ceiling=0)
     entered, release = asyncio.Event(), asyncio.Event()
+    stop_calls = []
 
     async def stop(model_id):
         assert model_id in pool._unloading_models
+        stop_calls.append(model_id)
         entered.set()
         await release.wait()
         raise RuntimeError("stop failed")
@@ -5048,12 +6003,41 @@ async def test_unload_marker_exists_before_stop_yields_and_clears_on_error():
     pool._stop_and_unload_engine = stop
     task = asyncio.create_task(pool._unload_engine("closing"))
     await entered.wait()
-    with pytest.raises(ModelBusyError):
-        await pool._unload_engine("closing")
+    joiner = asyncio.create_task(pool._unload_engine("closing"))
     release.set()
-    with pytest.raises(RuntimeError):
-        await task
+    for unload in (task, joiner):
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await unload
+    assert stop_calls == ["closing"]
     assert not pool._unloading_models
+
+
+@pytest.mark.asyncio
+async def test_get_engine_waits_for_teardown_in_progress(small_mock_model_dir):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(small_mock_model_dir))
+    entry = pool._entries["model-a"]
+    entry.engine = MagicMock()
+    release = asyncio.Event()
+
+    async def stop(model_id):
+        await release.wait()
+        entry.engine = None
+
+    pool._stop_and_unload_engine = stop
+    engine = MagicMock()
+    engine.start = AsyncMock()
+    with (
+        patch("omlx.engine_pool.mx") as mock_mx,
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+    ):
+        mock_mx.get_active_memory.return_value = 0
+        unload = asyncio.create_task(pool._unload_engine("model-a"))
+        load = asyncio.create_task(pool.get_engine("model-a"))
+        release.set()
+        assert await load is engine
+        await unload
 
 
 @pytest.mark.asyncio
@@ -5076,3 +6060,184 @@ async def test_cancelled_unload_retains_marker_until_stop_finishes():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not pool._unloading_models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_local_cluster_removal_preserves_busy_guard_and_scope(busy):
+    pool = _make_pool()
+    engine = MagicMock()
+    engine.runtime_failed_reason = "peer lost"
+    engine.has_active_requests.return_value = busy
+    pool._entries["test-model"] = EngineEntry(
+        model_id="test-model",
+        model_path="/fake/path",
+        model_type="llm",
+        engine_type="distributed_batched",
+        estimated_size=1000,
+        engine=engine,
+        in_use=int(busy),
+    )
+    pool._unload_engine = AsyncMock()
+    if busy:
+        with pytest.raises(ModelBusyError):
+            await pool.prepare_cluster_reload("test-model", local_only=True)
+        pool._unload_engine.assert_not_awaited()
+    else:
+        await pool.prepare_cluster_reload("test-model", local_only=True)
+        pool._unload_engine.assert_awaited_once_with("test-model", local_only=True)
+
+
+class TestIsMetalOutOfMemory:
+    """``is_metal_out_of_memory`` walks the cause chain of a failed load."""
+
+    def test_cause_cycles_terminate(self):
+        exc = ImportError("VoxtralProcessor requires the PyTorch library")
+        exc.__cause__ = exc
+        a, b = RuntimeError("a"), RuntimeError("b")
+        a.__cause__, b.__cause__ = b, a
+
+        assert is_metal_out_of_memory(exc) is False
+        assert is_metal_out_of_memory(a) is False
+
+    def test_out_of_memory_found_down_the_chain(self):
+        oom = RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory")
+        outer = RuntimeError("load failed")
+        outer.__cause__ = oom
+
+        assert is_metal_out_of_memory(outer) is True
+
+
+def _profile_pool(models, tmp_path, base, **profiles):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(models))
+    manager = ModelSettingsManager(tmp_path / "settings")
+    manager.set_settings("model-a", ModelSettings(**base))
+    for name, settings in profiles.items():
+        manager.save_profile(
+            "model-a", name, name, None, settings, expose_as_model=True
+        )
+    pool._settings_manager = manager
+    return pool, manager
+
+
+def _fake_engines(lora_errors):
+    created = []
+
+    def make(*args, lora_adapters=None, **kwargs):
+        engine = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        engine.lora_adapters, engine.lora_errors = lora_adapters, lora_errors
+        engine.has_active_requests.return_value = False
+        created.append(engine)
+        return engine
+
+    return created, make
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "profile", "fields"),
+    [
+        ({}, {"temperature": 0.2}, ["None", "None"]),
+        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"]),
+        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"]),
+        ({"prefill_helper_node_id": "node-1"}, {"lora_adapter": "y"}, ["None", "'y'"]),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2),
+    ],
+    ids=["no-adapter", "static", "static-mtp", "helper", "shared"],
+)
+async def test_profiles_share_an_engine_that_differs_only_by_adapter(
+    small_mock_model_dir, tmp_path, base, profile, fields
+):
+    pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, p=profile)
+    _, settings = manager.get_exposed_profile_runtime_settings_for_request("model-a:p")
+    created, make = _fake_engines({})
+    seen = []
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        for runtime in (None, settings):
+            await pool.get_engine("model-a", runtime_settings=runtime)
+            seen.append(dict(pool.get_entry("model-a").runtime_settings_signature))
+    assert [signature["lora_adapter"] for signature in seen] == fields
+    shared = fields[0].startswith("[")
+    expected = [[None, "y"]] if shared else [None] * (1 + (seen[0] != seen[1]))
+    assert [engine.lora_adapters for engine in created] == expected
+
+
+@pytest.mark.asyncio
+async def test_broken_profile_adapter_fails_only_its_own_requests(
+    small_mock_model_dir, tmp_path
+):
+    profiles = {name: {"lora_adapter": name} for name in ("y", "z")}
+    pool, manager = _profile_pool(small_mock_model_dir, tmp_path, {}, **profiles)
+    y, z = (
+        manager.get_exposed_profile_runtime_settings_for_request(f"model-a:{name}")[1]
+        for name in profiles
+    )
+    created, make = _fake_engines({"y": "missing"})
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        for _ in range(2):
+            with pytest.raises(ModelUnavailableError, match="y could not be loaded"):
+                await pool.get_engine("model-a", runtime_settings=y)
+        base = await pool.get_engine("model-a")
+        assert await pool.get_engine("model-a", runtime_settings=z) is base
+    assert created == [base]
+    assert base.lora_adapters == [None, "y", "z"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_broken", [False, True])
+async def test_failed_profile_load_does_not_block_base(
+    small_mock_model_dir, base_broken
+):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(small_mock_model_dir))
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings()
+    profile = ModelSettings(mtp_enabled=True)
+    starts = []
+
+    def make(*args, model_settings=None, **kwargs):
+        broken = model_settings.mtp_enabled or base_broken
+        engine = MagicMock(stop=AsyncMock())
+        engine.start = AsyncMock(side_effect=RuntimeError("bad") if broken else None)
+        starts.append(engine)
+        return engine
+
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        for _ in range(3):
+            with pytest.raises(ModelUnavailableError):
+                await pool.get_engine("model-a", runtime_settings=profile)
+            if base_broken:
+                with pytest.raises(ModelUnavailableError):
+                    await pool.get_engine("model-a")
+            else:
+                assert await pool.get_engine("model-a") is starts[-1]
+        assert len(starts) == 2
+        pool.discover_models(str(small_mock_model_dir))
+        with pytest.raises(ModelUnavailableError):
+            await pool.get_engine("model-a", runtime_settings=profile)
+    assert len(starts) == 3
+
+
+@pytest.mark.asyncio
+async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(small_mock_model_dir))
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings()
+    profile = ModelSettings(temperature=0.2)
+    errors = [RuntimeError("transient"), None, None]
+    engines = []
+
+    def make(*args, **kwargs):
+        engine = MagicMock(stop=AsyncMock())
+        engine.start = AsyncMock(side_effect=errors[len(engines)])
+        engines.append(engine)
+        return engine
+
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        with pytest.raises(ModelUnavailableError):
+            await pool.get_engine("model-a", runtime_settings=profile)
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+        assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]

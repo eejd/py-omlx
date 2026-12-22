@@ -56,7 +56,6 @@ def test_qsa_cache_is_not_retained_in_boundary_snapshots(cache_cls):
 def test_bool_mask_uses_tiled_sdpa_and_matches_dense(monkeypatch):
     from omlx.patches import sdpa256_attention as sdpa256
 
-    monkeypatch.setattr(sdpa256, "_FORCE_TILED", None)
     monkeypatch.setattr(sdpa256, "_SDPA256_MIN_KV_LEN", 64)
     monkeypatch.setattr(sdpa256, "_Q_TILE", 16)
     monkeypatch.setattr(sdpa256, "_KV_TILE", 64)
@@ -83,6 +82,9 @@ def test_bool_mask_uses_tiled_sdpa_and_matches_dense(monkeypatch):
 def test_long_bool_mask_turboquant_prefill_is_tiled_first(monkeypatch):
     from mlx_lm.models import base as mlx_base
 
+    # Replaces mlx-vlm's from_cache, which cannot unpack mlx-lm's 3-tuple
+    # KVCache.state. Import it here so the test does not rely on test order.
+    import omlx.turboquant_kv  # noqa: F401
     from omlx.patches import turboquant_attention as tq_attention
 
     tq_attention.apply_turboquant_attention_patch()
@@ -118,13 +120,7 @@ def test_long_bool_mask_turboquant_prefill_is_tiled_first(monkeypatch):
     assert calls == ["quantized"]
 
 
-def test_qwen4_mask_dense_seam_reaches_array_tiled_sdpa256(monkeypatch):
-    """Production seam: on the official mask_dense path the QSA indexer
-    builds an explicit array mask; with the sdpa256 patch installed that mask
-    must reach _array_tiled_sdpa256 (bounded) and never the native fused call
-    whose array-mask support could silently unfuse into the O(L^2) fp32
-    score matrix. Uses a real Qwen4ExpAttention at production head_dim=256
-    with gathered attention disabled by non-broadcast MRoPE positions."""
+def test_qwen4_mask_dense_seam_reaches_bounded_sdpa256(monkeypatch):
     from omlx import memory_monitor
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
     from omlx.patches import sdpa256_attention as sdpa256
@@ -179,11 +175,10 @@ def test_qwen4_mask_dense_seam_reaches_array_tiled_sdpa256(monkeypatch):
     attn = Qwen4ExpAttention(cfg)
     mx.eval(attn.parameters())
 
-    # Keep the gathered fast path off so the official mask_dense path runs:
-    # 3-D MRoPE positions with differing planes fail the gathered text
-    # eligibility on both this branch (broadcast check) and upstream main
-    # (2-D-only predicate), unlike the env knob which only exists here.
     prefill_len = 64  # > indexer_budget(16): the sparse mask engages
+    monkeypatch.setattr(
+        memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", prefill_len + 1
+    )
     position_ids = mx.stack(
         [
             mx.arange(prefill_len, dtype=mx.int32) * (1 + plane)
@@ -191,9 +186,12 @@ def test_qwen4_mask_dense_seam_reaches_array_tiled_sdpa256(monkeypatch):
         ]
     ).reshape(3, 1, prefill_len)
 
-    # Fresh sdpa256 install with test-sized KV floor.
-    importlib.import_module("mlx_lm.models.base")
-    importlib.import_module("mlx_vlm.models.base")
+    # Fresh sdpa256 install with test-sized KV floor. Rebind the concrete
+    # Qwen module explicitly: earlier patch tests can leave a wrapper there
+    # whose closed-over fallback predates this fresh sdpa256 installation.
+    mlx_base = importlib.import_module("mlx_lm.models.base")
+    vlm_base = importlib.import_module("mlx_vlm.models.base")
+    qwen35_module = sys.modules[Qwen4ExpAttention.__mro__[1].__module__]
     sdpa_snap = {
         mod: mod.scaled_dot_product_attention
         for name, mod in tuple(sys.modules.items())
@@ -201,25 +199,25 @@ def test_qwen4_mask_dense_seam_reaches_array_tiled_sdpa256(monkeypatch):
         and name.startswith(("mlx_lm.models.", "mlx_vlm.models."))
         and hasattr(mod, "scaled_dot_product_attention")
     }
+    mlx_base_snap = mlx_base.scaled_dot_product_attention
+    vlm_base_snap = vlm_base.scaled_dot_product_attention
+    qwen35_module.scaled_dot_product_attention = vlm_base.scaled_dot_product_attention
     min_kv_len_snap = sdpa256._SDPA256_MIN_KV_LEN
     routes_snap = memory_monitor._SDPA_TILED_PREFILL_HEAD_DIMS.get(256)
     monkeypatch.setattr(sdpa256, "_PATCHED", False, raising=False)
-    monkeypatch.setattr(sdpa256, "_FORCE_TILED", None, raising=False)
     assert sdpa256.apply_sdpa256_attention_patch(min_kv_len=32) is True
 
     calls = []
 
-    def tiled(queries, keys, values, scale, mask, sinks=None):
-        calls.append(mask)
+    def fused(queries, keys, values, **kwargs):
+        calls.append(kwargs)
         return mx.zeros(queries.shape, queries.dtype)
 
-    def boom(*args, **kwargs):
-        raise AssertionError(
-            "native fused SDPA must not see the Qwen4 explicit array mask"
-        )
+    def tiled(*args, **kwargs):
+        raise AssertionError("the fused kernel covers the Qwen4 array mask")
 
     monkeypatch.setattr(sdpa256, "_array_tiled_sdpa256", tiled)
-    monkeypatch.setattr(sdpa256.mx.fast, "scaled_dot_product_attention", boom)
+    monkeypatch.setattr(sdpa256.mx.fast, "scaled_dot_product_attention", fused)
 
     try:
         mx.random.seed(7)
@@ -229,14 +227,17 @@ def test_qwen4_mask_dense_seam_reaches_array_tiled_sdpa256(monkeypatch):
         mx.eval(out)
 
         assert out.shape == (1, prefill_len, 512)
-        assert len(calls) == 1
-        mask = calls[0]
-        assert isinstance(mask, mx.array)
-        assert 1 <= mask.ndim <= 4
+        # Other fused calls of the layer pass string masks.
+        masked = [c for c in calls if isinstance(c["mask"], mx.array)]
+        assert len(masked) == 1
+        assert masked[0]["force_fused"] is True
+        assert 1 <= masked[0]["mask"].ndim <= 4
         assert cache._omlx_last_prefill_gathered is False
     finally:
         for mod, fn in sdpa_snap.items():
             mod.scaled_dot_product_attention = fn
+        mlx_base.scaled_dot_product_attention = mlx_base_snap
+        vlm_base.scaled_dot_product_attention = vlm_base_snap
         sdpa256._SDPA256_MIN_KV_LEN = min_kv_len_snap
         if routes_snap is None:
             memory_monitor._SDPA_TILED_PREFILL_HEAD_DIMS.pop(256, None)

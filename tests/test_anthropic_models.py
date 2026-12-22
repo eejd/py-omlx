@@ -23,6 +23,7 @@ from omlx.api.anthropic_models import (
     ContentBlockText,
     ContentBlockToolResult,
     ContentBlockToolUse,
+    ContentBlockUnknown,
     ErrorEvent,
     InputJsonDelta,
     MessageDeltaEvent,
@@ -38,6 +39,7 @@ from omlx.api.anthropic_models import (
     TokenCountResponse,
     ToolChoice,
 )
+from omlx.api.anthropic_utils import convert_anthropic_to_internal
 
 
 class TestContentBlocks:
@@ -266,6 +268,34 @@ class TestAnthropicMessage:
         # Invalid role
         with pytest.raises(ValidationError):
             AnthropicMessage(role="invalid_role", content="x")
+
+
+class TestContentBlockUnknownType:
+    def test_unknown_type_is_accepted(self):
+        msg = AnthropicMessage(
+            role="user",
+            content=[
+                {
+                    "type": "tool_addition",
+                    "tool": {"type": "tool_reference", "name": "mcp__x__y"},
+                }
+            ],
+        )
+
+        assert isinstance(msg.content[0], ContentBlockUnknown)
+
+    @pytest.mark.parametrize(
+        "block",
+        [{"type": "text"}, {"type": "tool_result", "content": "x"}, {"type": ""}],
+    )
+    def test_malformed_known_type_is_rejected(self, block):
+        with pytest.raises(ValidationError):
+            AnthropicMessage(role="user", content=[block])
+
+    def test_untyped_block_keeps_inferred_type(self):
+        msg = AnthropicMessage(role="user", content=[{"text": "hi"}])
+
+        assert type(msg.content[0]) is ContentBlockText
 
 
 class TestAnthropicTool:
@@ -787,3 +817,31 @@ class TestErrorModels:
         assert resp.type == "error"
         assert resp.error.type == "api_error"
         assert resp.error.message == "Server error"
+
+
+class TestToolResultWithoutContent:
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "tool_result", "tool_use_id": "t1"},
+            {"type": "tool_result", "tool_use_id": "t1", "content": None},
+        ],
+    )
+    def test_tool_result_without_content_converts_to_empty(self, block):
+        request = MessagesRequest(
+            model="m",
+            max_tokens=5,
+            messages=[
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+                    ],
+                },
+                {"role": "user", "content": [block]},
+            ],
+        )
+
+        result = convert_anthropic_to_internal(request)[-1]["content"]
+        assert result == "[Tool Result (t1)]: "

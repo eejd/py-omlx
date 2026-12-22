@@ -1,63 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reroute sorted gather_qmm around defective M5 NAX kernels (issue #2267).
+"""Reroute sorted gather_qmm around a defective M5 NAX kernel (issue #2267).
 
 On M5-generation GPUs mlx dispatches ``sorted_indices=True`` quantized
 gather matmuls (the MoE sorted-prefill path) to the NAX
-``*_gather_qmm_rhs_nax`` kernels. Two independent defects corrupt their
-output through mlx 0.32.2:
+``*_gather_qmm_rhs_nax`` kernels. Whenever ``K % 64 != 0`` their tail reads
+weights and scales past the expert's K extent
+(``quantized_nax.h::affine_gather_qmm_rhs_nax``; the mxfp4 variant too).
+Through mlx 0.32.2 the activation tile load was unbounded as well, so the
+output was deterministically wrong. mlx 0.32.3 bounds the activations
+(ml-explore/mlx#4009), but the over-read stays: the output turns NaN when
+the memory past an expert holds a NaN or Inf. The int16 row-offset overflow
+past 32768 sorted rows (ml-explore/mlx#3856) is fixed in mlx 0.32.3
+(ml-explore/mlx#3922).
 
-- K remainder: the ``align_K=false`` tail bounds the activation tile
-  load by ``BK`` instead of the K remainder
-  (``quantized_nax.h::affine_gather_qmm_rhs_nax``), so whenever
-  ``K % 64 != 0`` the tail multiplies stale threadgroup weights with
-  out-of-bounds activation reads. The result is deterministically wrong
-  output plus occasional recycled-buffer garbage (~1e36). This is what
-  issue #2267's bit-exactness test caught: with ``inter=32`` the test's
-  ``down_proj`` runs at K=32. All dtypes are affected (bf16/fp16/fp32),
-  and the mxfp4 variant carries the same tail bug.
-- Row offsets: the int16 fix that landed in mlx 0.32.0 still misses this
-  kernel, so sorted row counts above 32768 overflow the row offset
-  (ml-explore/mlx#3856, fixed upstream by ml-explore/mlx#3922 after the
-  0.32.2 release). Reachable in production: a 4097+ token prefill chunk
-  of a top-8 MoE crosses the boundary, and a top-10 MoE (Qwen4-Exp)
-  crosses it at 3277 tokens.
+Dropping ``sorted_indices`` is always safe (the unsorted path computes the
+same product), so affected calls go to the unsorted path, which guards
+``K % 64 == 0`` before entering NAX and falls back to the verified steel
+kernels, at some prefill-throughput cost for those shapes only.
 
-``sorted_indices`` is a pure performance hint, so the wrapper can always
-fall back to dropping it. The two defects get different treatment:
-
-- ``K % 64 != 0`` drops the flag: the unsorted gather path guards
-  ``K % 64 == 0`` before entering NAX and falls back to the verified
-  steel kernels, at some prefill-throughput cost for the affected
-  shapes only.
-- Row overflow first goes to oMLX's native NAX gather kernel
-  (``custom_kernels/qwen35_prefill``), a copy of the mlx rhs kernel with
-  the row bound clamped before it narrows to int16. One dispatch covers
-  every row, and each output row is bit-identical to the sliced result.
-  Without the native extension, or for layouts it does not cover, the
-  call keeps the flag and is split instead: balanced ``<= 32768``-row
-  slices of the (already sorted) activations and indices whose partial
-  outputs are concatenated. Each slice stays on the NAX rhs kernel, which
-  keeps wide prefill chunks (4096+ tokens on a top-8/top-10 MoE) on the
-  tensor units instead of the per-row gather kernel. Slices are balanced
-  rather than cut at the cap so every slice still clears mlx's
-  ``rows / experts >= 4`` gate for the batched rhs path.
-
-The wrapper self-arms: the first matching call runs a tiny canary
-against an fp32 dequantized reference and only intervenes when the
-corruption is actually present on this machine/mlx build. Healthy
-setups keep the fast path untouched, and the patch retires itself once
-mlx ships a kernel fix. Kill switch: ``OMLX_M5_GATHER_QMM_FIX=0``; the
-native kernel alone can be disabled with ``OMLX_M5_GATHER_QMM_NATIVE=0``.
+The wrapper self-arms: the first matching call runs a tiny canary whose last
+expert is followed by NaN in the same buffer, against an fp32 dequantized
+reference, and only intervenes when the defect is present on this
+machine/mlx build. Healthy setups keep the fast path untouched, and the patch
+retires itself once mlx ships a kernel fix.
 
 On NAX hosts every supported sorted call (``transpose=True`` rhs gather
-of ``[M, 1, K]`` rows, bf16/fp16 activations, affine 4/8-bit or MXFP4
-weights, at least 4 rows per expert) goes to the runtime-compiled kernel
+of ``[M, 1, K]`` rows, bf16/fp16 activations, affine 4/8-bit, MXFP4 or
+NVFP4 weights, at least 4 rows per expert) goes to the runtime-compiled kernel
 in ``m5_gather_qmm_nax`` before any of the above: segmented tile
 scheduling (one expert per 64- to 128-row tile) on the tensor units,
 correct for any K and row count in one dispatch, bit-identical to mlx's
 sorted kernel wherever that kernel is correct. Each kernel instantiation self-tests
 once; anything unsupported or failing keeps the stock handling above.
-``OMLX_M5_GATHER_QMM_NAX=0`` disables only this route.
 
 ``fused_gate_up_activation`` lets a SwitchGLU forward whose fused ``[gate;
 up]`` sorted projection would take that route run its SwiGLU in the NAX
@@ -65,28 +39,25 @@ kernel's epilogue instead of a separate elementwise pass (bit-identical).
 Given the token rows and the sorted row map (``moe_routes.sort_routes``),
 that kernel reads each routed token's row in place instead of from the
 ``[T * k, 1, K]`` copy that the sort would otherwise gather (bit-identical).
+``split_gate_up_swiglu_oai`` does both for MiniMax M3.1, whose gate and up
+are separate projections with a scaled SwiGLU-OAI.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 
 import mlx.core as mx
 
 from omlx.custom_kernels.nax import is_nax_available
 
 from . import m5_gather_qmm_nax as _nax
+from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
 
-# ml-explore/mlx#3856: sorted row offsets overflow int16 past this count.
-_MAX_SORTED_ROWS = 32768
-
 _original_gather_qmm = None
 _defective: bool | None = None
-# Native NAX gather op, resolved on first oversized call (False: unavailable).
-_native_gather = None
 _nax_host: bool | None = None
 
 # Positional parameters of mx.gather_qmm after (x, w).
@@ -99,8 +70,15 @@ _POSITIONAL = (
     "group_size",
     "bits",
     "mode",
+    "global_scale",
 )
-_DEFAULT_GROUP_SIZE = {"affine": 64, "mxfp4": 32}
+_DEFAULT_GROUP_SIZE = {"affine": 64, "mxfp4": 32, "mxfp8": 32, "nvfp4": 16}
+
+
+def _poisoned_tail(a: mx.array, value) -> mx.array:
+    """``a`` followed in the same buffer by one more expert filled with ``value``."""
+    pad = mx.full((1,) + a.shape[1:], value, dtype=a.dtype)
+    return mx.concatenate([a, pad])[: a.shape[0]]
 
 
 def _sorted_gather_qmm_defective() -> bool:
@@ -121,9 +99,9 @@ def _sorted_gather_qmm_defective() -> bool:
     ref = x.astype(mx.float32) @ wd[idx].swapaxes(-1, -2).astype(mx.float32)
     out = _original_gather_qmm(
         x,
-        wq,
-        scales,
-        biases,
+        _poisoned_tail(wq, 0xFFFFFFFF),
+        _poisoned_tail(scales, float("nan")),
+        _poisoned_tail(biases, float("nan")),
         rhs_indices=idx,
         transpose=True,
         group_size=32,
@@ -138,15 +116,19 @@ def _sorted_gather_qmm_defective() -> bool:
         logger.warning(
             "sorted gather_qmm corrupts on this machine (canary max err "
             "%.3g); rerouting K %% 64 != 0 sorted calls to the unsorted "
-            "path and segmenting >%d-row sorted calls (issue #2267)",
+            "path (issue #2267)",
             err,
-            _MAX_SORTED_ROWS,
         )
     return _defective
 
 
 def _rhs_indices(args, kwargs):
     return args[3] if len(args) > 3 else kwargs.get("rhs_indices")
+
+
+def _global_scale(args, kwargs):
+    at = _POSITIONAL.index("global_scale")
+    return args[at] if len(args) > at else kwargs.get("global_scale")
 
 
 def _needs_reroute(x, args, kwargs) -> bool:
@@ -163,102 +145,7 @@ def _needs_reroute(x, args, kwargs) -> bool:
     # path with transposed weights (x @ w.T).
     if lhs is not None or rhs is None or not transpose:
         return False
-    if x.shape[-1] % 64:
-        return True
-    return rhs.size * x.shape[-2] > _MAX_SORTED_ROWS
-
-
-def _segment_bounds(rows: int) -> list[tuple[int, int]]:
-    """Balanced ``[start, stop)`` slices with at most ``_MAX_SORTED_ROWS`` each."""
-    count = -(-rows // _MAX_SORTED_ROWS)
-    size = -(-rows // count)
-    return [(start, min(start + size, rows)) for start in range(0, rows, size)]
-
-
-def _segmented_sorted_gather_qmm(x, w, args, kwargs):
-    """Issue an oversized sorted rhs call as ``<= 32768``-row slices.
-
-    Only the layout the MoE sorted path produces is handled: a 3-D
-    ``[rows, 1, K]`` activation with a flat sorted ``rhs_indices`` of the
-    same row count. Anything else returns None and the caller falls back
-    to dropping ``sorted_indices``.
-    """
-    rhs = _rhs_indices(args, kwargs)
-    if x.ndim != 3 or x.shape[1] != 1 or rhs.ndim != 1 or rhs.shape[0] != x.shape[0]:
-        return None
-    rows = int(x.shape[0])
-    outputs = []
-    for start, stop in _segment_bounds(rows):
-        seg_args = list(args)
-        seg_kwargs = kwargs
-        if len(args) > 3:
-            seg_args[3] = rhs[start:stop]
-        else:
-            seg_kwargs = dict(kwargs, rhs_indices=rhs[start:stop])
-        outputs.append(_original_gather_qmm(x[start:stop], w, *seg_args, **seg_kwargs))
-    return mx.concatenate(outputs, axis=0)
-
-
-def _resolve_native_gather():
-    """The native NAX gather op, or None when this build/machine lacks it."""
-    global _native_gather
-    if _native_gather is None:
-        _native_gather = False
-        if os.environ.get("OMLX_M5_GATHER_QMM_NATIVE", "1") != "0":
-            try:
-                from ..custom_kernels.qwen35_prefill import fast
-
-                if fast.gather_qmm_rhs_available():
-                    _native_gather = fast.qwen35_gather_qmm_rhs_t
-            except Exception:
-                logger.debug("native NAX gather_qmm unavailable", exc_info=True)
-    return _native_gather or None
-
-
-def _native_sorted_gather_qmm(x, w, args, kwargs):
-    """Issue an oversized sorted rhs call as one native NAX dispatch.
-
-    Covers the MoE sorted-prefill layout with affine weights; returns None
-    for anything else so the caller can slice instead.
-    """
-    native = _resolve_native_gather()
-    if native is None:
-        return None
-
-    def arg(position, name, default=None):
-        return args[position] if len(args) > position else kwargs.get(name, default)
-
-    scales = arg(0, "scales")
-    biases = arg(1, "biases")
-    rhs = _rhs_indices(args, kwargs)
-    group_size = arg(5, "group_size")
-    bits = arg(6, "bits")
-    if (
-        arg(7, "mode", "affine") != "affine"
-        or scales is None
-        or biases is None
-        or group_size is None
-        or bits is None
-        or kwargs.get("stream") is not None
-        or x.ndim != 3
-        or x.shape[1] != 1
-        or rhs.ndim != 1
-        or rhs.shape[0] != x.shape[0]
-    ):
-        return None
-    try:
-        return native(
-            mx.contiguous(x),
-            w,
-            scales,
-            biases,
-            mx.contiguous(rhs.astype(mx.uint32)),
-            int(bits),
-            int(group_size),
-        )
-    except ValueError:
-        # Layout outside the native kernel's validated envelope.
-        return None
+    return x.shape[-1] % 64 != 0
 
 
 def _on_nax_host() -> bool:
@@ -271,11 +158,10 @@ def _on_nax_host() -> bool:
     return _nax_host
 
 
-def _nax_rows_ok(x, w) -> bool:
+def _nax_rows_ok(rows: int, w) -> bool:
     """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
     B >= 16 rows and B / E >= 4); fewer rows per expert run the per-row
     qmv kernel, which is correct and cheaper there."""
-    rows = x.shape[0] if x.ndim == 3 else 0
     return rows >= 16 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
 
 
@@ -294,7 +180,7 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
         or not params.get("transpose", True)
     ):
         return None
-    if not _nax_rows_ok(x, w):
+    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
         return None
     mode = params.get("mode") or "affine"
     group_size = params.get("group_size")
@@ -319,22 +205,36 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
 
 
 def _gather_qmm_rerouted(x, w, *args, **kwargs):
-    if kwargs.get("sorted_indices") and _nax.enabled() and _on_nax_host():
+    if _global_scale(args, kwargs) is not None:
+        # The NAX kernels take no global scale; keep MLX's kernel.
+        return _original_gather_qmm(x, w, *args, **kwargs)
+    if kwargs.get("sorted_indices") and _on_nax_host():
         out = _nax_sorted_gather_qmm(x, w, args, kwargs)
         if out is not None:
             return out
     if _needs_reroute(x, args, kwargs) and _sorted_gather_qmm_defective():
-        if x.shape[-1] % 64 == 0:
-            out = _native_sorted_gather_qmm(x, w, args, kwargs)
-            if out is None:
-                out = _segmented_sorted_gather_qmm(x, w, args, kwargs)
-            if out is not None:
-                return out
         kwargs = dict(kwargs, sorted_indices=False)
     return _original_gather_qmm(x, w, *args, **kwargs)
 
 
 _gather_qmm_rerouted._omlx_m5_reroute = True
+
+
+def oqh_sorted_gather_qmm(x, w, rscale, indices, bits):
+    """Sorted oQh routed experts on the NAX tensor units, reading the row
+    scales in the kernel. None keeps the caller's path."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return None
+    return _nax.sorted_gather_qmm(
+        x,
+        w,
+        rscale,
+        None,
+        indices.astype(mx.uint32),
+        group_size=64,
+        bits=bits,
+        mode="oqh",
+    )
 
 
 # SwitchGLU activations the gate/up epilogue reproduces, by exact class:
@@ -394,9 +294,11 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False):
         return None
-    if not (_nax.enabled() and _on_nax_host()):
+    if not _on_nax_host():
         return None
     if "bias" in proj or not all(hasattr(proj, a) for a in ("group_size", "bits")):
+        return None
+    if "global_scale" in proj:
         return None
     w = proj.get("weight")
     scales = proj.get("scales")
@@ -404,7 +306,7 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not isinstance(x, mx.array) or not isinstance(indices, mx.array):
         return None
-    if not _nax_rows_ok(x, w):
+    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
         return None
     kw = dict(
         group_size=int(proj.group_size),
@@ -425,15 +327,90 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
     )
 
 
+def sorted_gather_qmm_rows(
+    x_tok, row_map, w, scales, biases, indices, *, group_size, bits, mode
+):
+    """The sorted ``mx.gather_qmm`` of the rows ``x_tok[row_map]``
+    (``moe_routes.sort_routes``) on the NAX sorted kernel, which reads them
+    from ``x_tok`` in place (bit-identical). None when that kernel does not
+    take the call; the caller then runs ``mx.gather_qmm``."""
+    if not (
+        getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
+        and _on_nax_host()
+        and _nax_rows_ok(int(row_map.shape[0]), w)
+    ):
+        return None
+    return _nax.sorted_gather_qmm(
+        x_tok,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        row_map=row_map,
+    )
+
+
+def split_gate_up_swiglu_oai(
+    gate, up, x, indices, *, alpha, limit, beta, expert_scales
+):
+    """MiniMax M3.1's scaled SwiGLU-OAI of the separate ``gate`` and ``up``
+    switch projections on the sorted routes, in one kernel, or None.
+
+    ``x`` holds the token rows ``[..., K]`` and ``indices`` their routes
+    ``[..., k]``. Returns ``(hidden, idx, inv_order)``: ``idx`` and
+    ``inv_order`` are those of ``moe_routes.sort_routes`` and ``hidden`` is
+    the ``[M, 1, n]`` activation of the sorted routes. Taken where the two
+    ``sorted_indices=True`` projections would run on the NAX sorted gather
+    kernel (the conditions of ``fused_gate_up_activation``, same format for
+    both): the kernel reads the token rows in place and applies the activation
+    with ``expert_scales`` = ``(gate, up)`` in its epilogue
+    (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu_oai``, self-tested
+    bit-identical to the unfused path). None otherwise.
+    """
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return None
+    operands, formats = [], set()
+    for proj in (gate, up):
+        # A module that wraps the projection holds no arrays: it must be called.
+        w, scales = proj.get("weight"), proj.get("scales")
+        if not isinstance(w, mx.array) or not isinstance(scales, mx.array):
+            return None
+        if "bias" in proj or "global_scale" in proj:
+            return None
+        if not all(hasattr(proj, a) for a in ("group_size", "bits", "mode")):
+            return None
+        operands.append((w, scales))
+        formats.add((int(proj.group_size), int(proj.bits), proj.mode))
+    if len(formats) != 1 or not _nax_rows_ok(indices.size, operands[0][0]):
+        return None
+    group_size, bits, mode = formats.pop()
+    x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), indices)
+    hidden = _nax.sorted_gather_qmm_swiglu_oai(
+        x_tok,
+        *operands,
+        idx,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        alpha=alpha,
+        limit=limit,
+        beta=beta,
+        expert_scales=expert_scales,
+        row_map=row_map,
+    )
+    return None if hidden is None else (hidden, idx, inv_order)
+
+
 def apply_m5_gather_qmm_workaround() -> bool:
     """Install the reroute wrapper on ``mx.gather_qmm``.
 
     Idempotent; returns True when the wrapper was installed by this
-    call. Disabled entirely via ``OMLX_M5_GATHER_QMM_FIX=0``.
+    call.
     """
     global _original_gather_qmm
-    if os.environ.get("OMLX_M5_GATHER_QMM_FIX", "1") == "0":
-        return False
     if getattr(mx.gather_qmm, "_omlx_m5_reroute", False):
         return False
     _original_gather_qmm = mx.gather_qmm

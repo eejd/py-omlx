@@ -24,12 +24,9 @@ The formula and workflow use Ruby and shell syntax, so these are text-level
 assertions that the guards stay present.
 """
 
-import re
 from pathlib import Path
 
 import pytest
-
-from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
 
 FORMULA_PATH = Path(__file__).resolve().parents[1] / "Formula" / "omlx.rb"
 WORKFLOW_PATH = (
@@ -71,6 +68,14 @@ class TestFormulaReleaseUpdate:
         assert f'sha256 "{SPACY_MODEL_SHA256}"' in resource_block
 
 
+class TestFormulaService:
+    def test_service_runs_as_interactive_process(self, formula):
+        service_start = formula.index("  service do")
+        service_block = formula[service_start : formula.index("\n  end", service_start)]
+
+        assert "process_type :interactive" in service_block
+
+
 class TestMacOS27Workarounds:
     def test_tokenizers_built_from_source_on_macos_27(self, formula):
         """Rust wheels with 4-byte-aligned LINKEDIT must be rebuilt natively."""
@@ -106,8 +111,14 @@ class TestSharedPipFlags:
             ' "--no-binary", no_binary]' in formula
         )
         assert "system(*pip_install, install_spec)" in formula
-        assert 'system(*pip_install, ".[all]")' in formula
-        assert 'system(*pip_install, "python-multipart>=0.0.5")' in formula
+
+    def test_audio_extra_is_the_only_mlx_audio_source(self, formula):
+        """spaCy for the model check comes only from omlx's [audio] extra, and a
+        separate mlx-audio resource pins a second revision that drifts (#4942).
+        [cluster] comes along for zeroconf, which finds NVIDIA prefill helpers."""
+        assert '"audio,cluster,grammar" : "audio,cluster"' in formula
+        assert 'install_spec = "#{buildpath}[#{extras}]"' in formula
+        assert 'resource "mlx-audio"' not in formula
 
     def test_no_bare_pip_install_besides_spacy_wheel(self, formula):
         """The only direct pip invocation is the --no-deps local spaCy model
@@ -118,15 +129,11 @@ class TestSharedPipFlags:
 
 class TestCustomKernelBuild:
     def test_formula_covers_every_native_kernel_package(self, formula):
-        """Source checks and import verification must cover every extension."""
-        match = re.search(
-            r"^\s*CUSTOM_KERNELS = %w\[([^]]+)\]\.freeze$", formula, re.MULTILINE
-        )
-
-        assert match is not None
-        assert tuple(match.group(1).split()) == NATIVE_KERNEL_PACKAGES
-        assert "kernel_sources = CUSTOM_KERNELS.map" in formula
-        assert "for package in #{CUSTOM_KERNELS.inspect}:" in formula
+        """The formula on main also builds the current release tarball, so it
+        reads the package list from the installed oMLX instead of a copy."""
+        assert "CUSTOM_KERNELS" not in formula
+        assert 'glob("*/csrc")' in formula
+        assert "from omlx.custom_kernels import native_kernel_status" in formula
 
     def test_cmake_pinned_to_venv_python(self, formula):
         """CMake must not discover a stray system Python for kernel builds."""
@@ -135,3 +142,13 @@ class TestCustomKernelBuild:
     def test_kernel_verification_not_shadowed_by_buildpath(self, formula):
         """Import check must run outside buildpath's raw omlx/ source tree."""
         assert "Dir.chdir(libexec)" in formula
+
+    def test_metal_toolchain_checked_before_kernel_build(self, formula):
+        block = formula.index('if build.with?("custom-kernel")')
+        guard = formula.index('quiet_system("/usr/bin/xcrun", "metal", "--version")', block)
+        assert guard < formula.index('ENV["OMLX_WITH_CUSTOM_KERNEL"]', block)
+
+    def test_metal_guard_executes_the_compiler(self, formula):
+        """`xcrun -f metal` succeeds whenever the shim exists, which it does even
+        when the Metal toolchain behind it cannot run, so it cannot be the guard."""
+        assert 'quiet_system("/usr/bin/xcrun", "-f", "metal")' not in formula

@@ -3,6 +3,8 @@
 ``server_aliases`` save/validate path in /admin/api/global-settings."""
 
 import asyncio
+import json
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -16,6 +18,8 @@ import omlx.admin.routes as admin_routes
 import omlx.server  # noqa: F401 — ensure server module is imported first (triggers set_admin_getters)
 import omlx.utils.network as network
 from omlx.admin.routes import GlobalSettingsRequest
+from omlx.scheduler import SchedulerConfig
+from omlx.server import _server_state
 from omlx.settings import GlobalSettings
 from omlx.utils.network import (
     detect_server_aliases,
@@ -31,6 +35,11 @@ from omlx.utils.network import (
 # =============================================================================
 # Helpers
 # =============================================================================
+
+
+@pytest.fixture(autouse=True)
+def answered_reverse_lookup(monkeypatch):
+    monkeypatch.setattr(network.socket, "getfqdn", lambda: "mac.example")
 
 
 def _make_global_settings(
@@ -815,6 +824,55 @@ class TestUpdateGlobalSettingsAudioUpload:
         gs.save.assert_not_called()
 
 
+class TestHuggingFaceTokenSetting:
+    def test_token_sets_and_clears_env_without_leaking(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        memory_info = {
+            "total_bytes": 16 * 1024**3,
+            "total_formatted": "16GB",
+            "auto_limit_formatted": "10GB",
+            "available_bytes": 8 * 1024**3,
+            "omlx_phys_footprint_bytes": 2 * 1024**3,
+            "free_memory_bytes": 4 * 1024**3,
+            "inactive_memory_bytes": 2 * 1024**3,
+            "active_memory_bytes": 2 * 1024**3,
+            "iogpu_wired_limit_bytes": 0,
+            "omlx_wired_limit_request_bytes": 0,
+            "memory_guard_preview": {},
+        }
+        disk_info = {"total_bytes": 100 * 1024**3, "total_formatted": "100GB"}
+
+        def fetch():
+            with (
+                patch.object(
+                    admin_routes, "get_system_memory_info", return_value=memory_info
+                ),
+                patch.object(admin_routes, "get_ssd_disk_info", return_value=disk_info),
+            ):
+                return asyncio.run(admin_routes.get_global_settings(is_admin=True))
+
+        with _patched_global_settings(gs):
+            result = asyncio.run(
+                admin_routes.update_global_settings(
+                    request=GlobalSettingsRequest(hf_token="hf_secret_value"),
+                    is_admin=True,
+                )
+            )
+            assert "hf_token" in result["runtime_applied"]
+            assert os.environ["HF_TOKEN"] == "hf_secret_value"
+            assert fetch()["huggingface"]["token_set"] is True
+            assert "hf_secret_value" not in json.dumps(fetch())
+
+            asyncio.run(
+                admin_routes.update_global_settings(
+                    request=GlobalSettingsRequest(hf_token=""), is_admin=True
+                )
+            )
+            assert "HF_TOKEN" not in os.environ
+            assert fetch()["huggingface"]["token_set"] is False
+
+
 class TestApplyCacheSettingsRuntimeGdn:
     """Runtime cache rebuild uses the newly persisted GDN policy."""
 
@@ -836,12 +894,7 @@ class TestApplyCacheSettingsRuntimeGdn:
 
         with patch.object(_server_state, "engine_pool", pool):
             success, _message = asyncio.run(
-                admin_routes._apply_cache_settings_runtime(
-                    None,
-                    None,
-                    None,
-                    gs,
-                )
+                admin_routes._apply_cache_settings_runtime(None, gs)
             )
 
         assert success is True
@@ -1284,7 +1337,7 @@ def test_global_defaults_ignore_overrides_and_do_not_write(tmp_path, monkeypatch
     assert data["memory"]["prefill_memory_guard"] is True
     assert data["cache"]["ssd_cache_max_size"] == "auto"
     assert data["sampling"] == defaults.sampling.to_dict()
-    assert data["auth"]["api_key"] == ""
+    assert "api_key" not in data["auth"]
     assert gs.server.port == 9123
     assert gs.auth.api_key == "keep-key"
     assert gs.model.model_dirs == [str(tmp_path / "models")]
@@ -1358,23 +1411,33 @@ def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
         assert gs.cache.gdn_ssd_split_enabled is split
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_qwen4_decode_setting_updates_future_model_loads(enabled):
-    from omlx.scheduler import SchedulerConfig
-    from omlx.server import _server_state
+def test_unavailable_ssd_cache_dir_stays_off_on_save(tmp_path):
+    not_a_dir = tmp_path / "not-a-dir"
+    not_a_dir.write_text("")
+    gs = GlobalSettings(base_path=tmp_path / "omlx")
+    gs.cache.ssd_cache_dir = str(not_a_dir / "cache")
+    gs.cache.ssd_cache_max_size = "1GB"
+    gs.ensure_directories()
+    gs.save = MagicMock()
 
-    gs = _make_global_settings()
-    gs.server.qwen4_gdn_decode_wide_proj = not enabled
-    pool = SimpleNamespace(
-        _scheduler_config=SchedulerConfig(qwen4_gdn_decode_wide_proj=not enabled)
-    )
-    request = GlobalSettingsRequest(qwen4_gdn_decode_wide_proj=enabled)
-    with _patched_global_settings(gs), patch.object(_server_state, "engine_pool", pool):
-        result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
-        )
-    assert result["success"] is True
-    assert "qwen4_gdn_decode_wide_proj" not in result["runtime_applied"]
-    assert gs.server.qwen4_gdn_decode_wide_proj is enabled
-    assert pool._scheduler_config.qwen4_gdn_decode_wide_proj is enabled
-    gs.save.assert_called_once()
+    # The dashboard sends the configured dir back. It is not a dir change.
+    request = GlobalSettingsRequest(ssd_cache_dir=gs.cache.ssd_cache_dir)
+    with (
+        _patched_global_settings(gs),
+        patch.object(
+            admin_routes,
+            "_apply_cache_settings_runtime",
+            new_callable=AsyncMock,
+            return_value=(True, "applied"),
+        ) as apply_cache,
+    ):
+        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+    apply_cache.assert_not_awaited()
+
+    pool = MagicMock()
+    pool._scheduler_config = SchedulerConfig(paged_ssd_cache_dir="/tmp/cache")
+    pool.get_loaded_model_ids.return_value = []
+    with patch.object(_server_state, "engine_pool", pool):
+        asyncio.run(admin_routes._apply_cache_settings_runtime(None, gs))
+    assert pool._scheduler_config.paged_ssd_cache_dir is None
+    assert pool._scheduler_config.paged_ssd_cache_max_size == 0

@@ -46,17 +46,25 @@ def _fresh_detokenizer(tokenizer: Any, key: str, build: Callable[[], Any]) -> An
     return detokenizer
 
 
+def template_owns_bos(tokenizer, prompt: str) -> bool:
+    """True when a rendered chat prompt already starts with the tokenizer's BOS text.
+
+    Templates such as Llama 3's begin with ``{{ bos_token }}``. Encoding such a prompt
+    with the tokenizer's default ``add_special_tokens=True`` yields two leading BOS ids,
+    so the special tokens are left out in that case.
+    """
+    bos_token = getattr(tokenizer, "bos_token", None)
+    return (
+        isinstance(bos_token, str) and bool(bos_token) and prompt.startswith(bos_token)
+    )
+
+
 def encode_rendered_prompt(tokenizer, prompt: str) -> list[int]:
     """Tokenize a chat-template-rendered prompt without a second BOS.
 
-    Templates such as Llama 3's begin with ``{{ bos_token }}``. Encoding the rendered
-    text with the tokenizer's default ``add_special_tokens=True`` then yields two
-    leading BOS ids. When the prompt already starts with the tokenizer's BOS text the
-    template owns it, so special tokens are not added again; otherwise the tokenizer
-    default applies. Raw ``/v1/completions`` prompts do not use this helper.
+    Raw ``/v1/completions`` prompts do not use this helper.
     """
-    bos_token = getattr(tokenizer, "bos_token", None)
-    if isinstance(bos_token, str) and bos_token and prompt.startswith(bos_token):
+    if template_owns_bos(tokenizer, prompt):
         return list(tokenizer.encode(prompt, add_special_tokens=False))
     return list(tokenizer.encode(prompt))
 
@@ -168,6 +176,11 @@ def is_harmony_model(model_name: str, config: dict[str, Any] | None = None) -> b
             return True
 
     return False
+
+
+def is_mimo_tool_template(template: Any) -> bool:
+    """Whether the template writes qwen3_coder calls with no newline (MiMo, #4933)."""
+    return isinstance(template, str) and "<tool_call><function=" in template
 
 
 def is_gemma4_model(model_name: str, config: dict[str, Any] | None = None) -> bool:

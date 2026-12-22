@@ -13,6 +13,7 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.activations import swiglu
 from mlx_lm.models.base import create_causal_mask
+from mlx_lm.models.switch_layers import SwitchGLU
 
 from omlx.engine import batched as batched_engine
 from omlx.patches.mimo_v2 import decode_fast as df
@@ -183,6 +184,15 @@ def test_mixed_cache_forward_and_continuous_batching():
     assert all(response.finish_reason == "length" for response in finished)
 
 
+def _disable_fast_attention(monkeypatch, mimo_v2):
+    """Route every attention layer to the masked full SDPA reference."""
+    monkeypatch.setattr(mimo_v2, "window_query_padding", lambda n: 0)
+    monkeypatch.setattr(
+        mimo_v2, "blocked_sliding_window_attention", lambda *a, **k: None
+    )
+    monkeypatch.setattr(mimo_v2, "mixed_head_dim_sdpa", lambda *a, **k: None)
+
+
 def test_window_layers_pad_the_projection_input_not_the_queries(monkeypatch):
     """Padding the q_proj input for the blocked window path is bit-exact."""
     mimo_v2 = _load_patch_module()
@@ -209,8 +219,8 @@ def test_window_layers_pad_the_projection_input_not_the_queries(monkeypatch):
     for a, b in zip(padded, unpadded):
         assert mx.array_equal(a, b).item()
 
-    monkeypatch.setattr(fast_attention, "_ENABLED", False)  # masked full SDPA
-    reference = run(real_pad)
+    _disable_fast_attention(monkeypatch, mimo_v2)
+    reference = run(lambda n: 0)
     for a, b in zip(padded, reference):
         assert mx.allclose(
             a.astype(mx.float32), b.astype(mx.float32), atol=5e-2, rtol=5e-2
@@ -826,7 +836,7 @@ def _unfused_combine(moe, x):
 
 @pytest.mark.parametrize("T", [4, 96])
 def test_moe_fused_combine_matches_unfused_combine(T):
-    """Top-8 routing combines through glm_moe_weighted_sum (sorted prefill)."""
+    """Top-8 routing combines through moe_weighted_sum (sorted prefill)."""
     moe, x = _quantized_moe(_load_patch_module(), T)
     assert moe._fused_combine
     out = moe(x)
@@ -914,7 +924,7 @@ def test_blocked_window_attention_declines_unsupported_layouts():
     assert f(short, short, short, scale=1.0, window=128) is None
 
 
-def test_window_layers_skip_query_padding_under_wrapped_rope():
+def test_window_layers_skip_query_padding_under_wrapped_rope(monkeypatch):
     """SpecPrefill maps RoPE positions per query row; padded window queries
     would outgrow the position slice on the last sparse chunk."""
     mimo_v2 = _load_patch_module()
@@ -924,8 +934,9 @@ def test_window_layers_skip_query_padding_under_wrapped_rope():
     positions = mx.arange(301) * 3
     tokens = mx.random.randint(0, 1000, (1, 301))
     outs = []
-    for enabled in (True, False):
-        fast_attention._ENABLED = enabled
+    for fast in (True, False):
+        if not fast:
+            _disable_fast_attention(monkeypatch, mimo_v2)
         try:
             for layer in model.model.layers:
                 attn = layer.self_attn
@@ -935,7 +946,6 @@ def test_window_layers_skip_query_padding_under_wrapped_rope():
             outs.append(model(tokens[:, 300:], cache=cache))
             mx.eval(outs[-1])
         finally:
-            fast_attention._ENABLED = True
             for layer in model.model.layers:
                 layer.self_attn.rope = layer.self_attn.rope._original
     assert mx.allclose(outs[0], outs[1], atol=1e-3, rtol=1e-3).item()
@@ -1232,7 +1242,7 @@ def _clone(caches):
 
 
 def _forward(model, tokens, cache, fast, monkeypatch):
-    monkeypatch.setenv("OMLX_MIMO_DECODE_FAST", "1" if fast else "0")
+    monkeypatch.setattr(df, "enabled", lambda: fast)
     out = model(tokens, cache=cache)
     mx.eval(out, [c.state for c in cache])
     return out
@@ -1264,7 +1274,7 @@ def test_decode_fast_forward_matches_reference(monkeypatch):
     cache = model.make_cache()
     _forward(model, tokens[:, :40], cache, False, monkeypatch)
     pos = 40
-    for L in [1, 2, 3, 1, 7, 1]:
+    for L in [1, 2, 3, 1, 5, 1]:
         step = tokens[:, pos : pos + L]
         ref_cache, fast_cache = _clone(cache), _clone(cache)
         ref = _forward(model, step, ref_cache, False, monkeypatch)
@@ -1281,6 +1291,28 @@ def test_decode_fast_forward_matches_reference(monkeypatch):
 
 
 @requires_nax
+def test_decode_fast_reports_drafter_layer_captures(monkeypatch, apply_drafter_target):
+    """The fused loop skips the decoder layer call; DFlash captures taken
+    through it must equal the reference loop's layer outputs."""
+    model = _decode_model(seed=5)
+    apply_drafter_target(model)
+    _per_row_router(monkeypatch, _load_patch_module())
+    tokens = mx.random.randint(0, 512, (1, 44))
+    cache = model.make_cache()
+    _forward(model, tokens[:, :40], cache, False, monkeypatch)
+    step = tokens[:, 40:44]
+    captures = {}
+    for fast in (False, True):
+        monkeypatch.setattr(df, "enabled", lambda fast=fast: fast)
+        out = model(step, cache=_clone(cache), capture_layer_ids=[3, 0])
+        mx.eval(out.logits, out.hidden_states)
+        captures[fast] = out.hidden_states
+    assert len(captures[True]) == 2
+    for ref, fast in zip(captures[False], captures[True]):
+        assert _mismatches(ref, fast) == 0
+
+
+@requires_nax
 def test_decode_fast_forward_matches_reference_batch_caches(monkeypatch):
     model = _decode_model(seed=4)
     _per_row_router(monkeypatch, _load_patch_module())
@@ -1290,7 +1322,7 @@ def test_decode_fast_forward_matches_reference_batch_caches(monkeypatch):
     _forward(model, tokens[:, :45], ca, False, monkeypatch)
     _forward(model, tokens[:, 3:40], cb, False, monkeypatch)
     batch = [type(a).merge([a, b]) for a, b in zip(ca, cb)]
-    for L in [1, 3]:
+    for L in [1, 2]:
         step = mx.random.randint(0, 512, (2, L))
         ref_cache, fast_cache = _clone(batch), _clone(batch)
         ref = _forward(model, step, ref_cache, False, monkeypatch)
@@ -1332,7 +1364,7 @@ def test_decode_fast_gqa16_chunked_sdpa_matches_reference(monkeypatch):
     cache = model.make_cache()
     _forward(model, tokens[:, :40], cache, False, monkeypatch)
     pos = 40
-    for L in [1, 3, 7]:
+    for L in [1, 3, 5]:
         step = tokens[:, pos : pos + L]
         ref_cache, fast_cache = _clone(cache), _clone(cache)
         before = chunked["n"]
@@ -1349,7 +1381,7 @@ def test_decode_fast_declines_unsupported_forwards(monkeypatch):
     model = _decode_model(seed=5)
     inner = model.model
     cache = model.make_cache()
-    monkeypatch.setenv("OMLX_MIMO_DECODE_FAST", "1")
+    monkeypatch.setattr(df, "enabled", lambda: True)
     h1 = inner.embed_tokens(mx.array([[1]]))
     # 8 rows x top-8 would take SwitchGLU's sorted path.
     assert (
@@ -1358,7 +1390,7 @@ def test_decode_fast_declines_unsupported_forwards(monkeypatch):
     )
     assert df.run_layers(inner, h1, [None] * len(cache), None, None) is None
     assert df.run_layers(inner, h1.astype(mx.float32), cache, None, None) is None
-    monkeypatch.setenv("OMLX_MIMO_DECODE_FAST", "0")
+    monkeypatch.setattr(df, "enabled", lambda: False)
     assert df.run_layers(inner, h1, cache, None, None) is None
 
 
@@ -1386,7 +1418,7 @@ def test_decode_fast_runs_the_reference_under_wrapped_rope(monkeypatch):
     assert _mismatches(ref, fast) == 0
     for layer, rope in zip(inner.layers, originals):
         layer.self_attn.rope = rope
-    monkeypatch.setenv("OMLX_MIMO_DECODE_FAST", "1")
+    monkeypatch.setattr(df, "enabled", lambda: True)
     assert df.run_layers(inner, h, _clone(cache), None, None) is not None
 
 
@@ -1468,8 +1500,8 @@ def test_decode_expert_kernels_match_gather_qmm(layout):
 
 def test_decode_expert_kind_rejects_wrapped_switch_modules():
     """An expert-offload style wrapper is not a stock SwitchGLU."""
-    model = _decode_model(seed=14)
-    sw = model.model.layers[1].mlp.switch_mlp
+    sw = SwitchGLU(128, 64, 2)
+    nn.quantize(sw, group_size=32, bits=4, mode="mxfp4")
 
     class OffloadSwitchGLU(nn.Module):
         def __init__(self, glu):

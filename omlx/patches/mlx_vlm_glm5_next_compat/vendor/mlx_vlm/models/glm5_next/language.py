@@ -1,3 +1,4 @@
+import itertools
 import logging
 from functools import partial
 from typing import Any, Optional
@@ -18,10 +19,10 @@ from ..deepseek_v4.hyper_connection import hc_expand as _hc_expand
 from ..fast_ops import exact_hc_norm
 from ..linear import DECODE_BLOCK_SIZE
 from mlx_lm.models.mla import MultiLinear
-from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import glm53_kda_prework
 from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as _decode_kernels
 from omlx.patches.deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
+from omlx.patches.glm_moe_dsa.sparse_mla_nax import nax_sparse_mla_available
 from omlx.patches.glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from omlx.patches.glm_moe_dsa.deepseek_v32 import (
     Model as DSV32Model,
@@ -32,8 +33,11 @@ from omlx.patches.glm_moe_dsa.sparse_mla import (
     q8_vup_flat,
     sparse_mla_attention,
 )
+from omlx.patches import row_exact_qmv
 from omlx.patches.qwen35_verify_qmm import _is_armed as _verify_qmm_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed as _row_exact_armed
+from omlx.patches.qwen35_verify_qmm import takes_verify_route as _takes_verify_route
+from omlx.oqh import trellis
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     max_rows_per_call,
@@ -43,10 +47,22 @@ from .config import ModelConfig, TextConfig
 from . import hc_prefill
 from .gated_delta import gated_delta_update
 from .linear import fused_quantized_matmul, linear_forward
-
+from .small_indexer import (
+    batched_windows,
+    small_scores,
+    expand_windows,
+    native_topk_required,
+)
+from .sparse_mla_decode import (
+    sparse_mla_decode,
+    sparse_mla_decode_batched,
+    supports_sparse_mla_mask,
+)
 
 logger = logging.getLogger(__name__)
 _NATIVE_INDEXER_WARNED = False
+# Smallest pool the native decode scan accepts (dsa_indexer.cpp).
+_NATIVE_DECODE_MIN_POOL = 1024
 
 
 # Causal row blocks of the dense-prefix attention (1 = one call).
@@ -64,11 +80,19 @@ def _cache_parts(cache):
 # Single-sequence decode (L == 1) and short verify blocks (L <= 8, the
 # DECODE_BLOCK_SIZE of the shared HC helpers) run fused kernels that
 # reproduce the reference op graph bit for bit; see decode_kernels.py.
-# They are validated on M5 (NAX) GPUs and used there.
-_DECODE_FUSION = is_nax_available()
-_DECODE_BLOCK = 8
+# They run on M3 and newer GPUs (decode_kernels.fused_decode_supported).
+_DECODE_FUSION = _decode_kernels.fused_decode_supported()
+_DECODE_BLOCK = DECODE_BLOCK_SIZE
+# Split-K decode/verify (small_indexer.py, sparse_mla_decode.py) on NAX GPUs.
+_SMALL_QUERY_VERIFY_ROWS = _DECODE_BLOCK
+_SMALL_QUERY_INDEXER = True
+_DSA_DECODE_FUSED = True
+# Native prefill scoring uses a 64-query/key matrix tile.
+_NATIVE_INDEXER_MATRIX_TILE_ROWS = 64
+# The native radix selector handles exactly this many pooled windows.
+_NATIVE_RADIX_TOPK_WINDOWS = 512
 
-# One-token decode forwards start evaluating every this many layers.
+# Decode and short verification start evaluating every this many layers.
 # A step is ~800 dependent dispatches whose Python graph build takes ~2.7 ms;
 # mlx keeps at most ~10 command buffers in flight and, with its default
 # per-buffer size budget (every expert or projection weight input counts in
@@ -80,12 +104,13 @@ _DECODE_EVAL_EVERY = 8
 
 
 def _decode_hc_pre(connection, norm, x: mx.array):
-    """HC collapse plus the branch's input RMSNorm for B == 1, L <= 8.
+    """HC collapse plus the branch's input RMSNorm for B * L <= 8 tokens.
 
     Two dispatches (``hc_mix`` and ``exact_hc_norm``) replace the
-    cast/RMS/mix-GEMV/sinkhorn-collapse/RMSNorm chain; every row equals the
-    reference ``connection(x)`` followed by ``norm`` (the one-token GEMV
-    reduction, which the reference also uses per token for L <= 8).
+    cast/RMS/mix-GEMV/sinkhorn-collapse/RMSNorm chain. Every row uses the
+    one-token GEMV reduction: one sequence equals the reference
+    ``connection(x)`` followed by ``norm`` (which also reduces per token for
+    L <= 8), and a batch row equals its one-token decode.
     Returns None when the shape or module state is not covered.
     """
     if (
@@ -93,14 +118,32 @@ def _decode_hc_pre(connection, norm, x: mx.array):
         or connection.training
         or connection.hc_mult != 4
         or x.ndim != 4
-        or x.shape[0] != 1
-        or not 1 <= x.shape[1] <= _DECODE_BLOCK
+        or not 1 <= x.shape[0] * x.shape[1] <= _DECODE_BLOCK
     ):
         return None
-    mixes = _decode_kernels.hc_mix(x, connection.fn, connection.norm_eps)
+    mixes = _decode_kernels.hc_mix(
+        x, _decode_kernels.mix_weights(connection), connection.norm_eps
+    )
     if mixes is None:
         return None
     return exact_hc_norm(connection, norm, x, mixes)
+
+
+def _routed_projections(sw, x2):
+    """Routed gate / up of a SwitchGLU for the fused kernels, and x in the
+    experts' basis when they are oQh (None otherwise)."""
+    if getattr(sw, "oqh_experts", None) is not None:
+        return sw.gate_proj, sw.up_proj, sw.oqh_rotated_input(x2)
+    if "gate_up_proj" in sw:
+        return sw.gate_up_proj, None, None
+    return sw.gate_proj, sw.up_proj, None
+
+
+def _routed_act(sw, act, top_k):
+    """oQh experts read the routed activations in their down projection's basis."""
+    if getattr(sw, "oqh_experts", None) is None:
+        return None
+    return sw.down_proj.rotate(act[:, :top_k])
 
 
 def _switch_projections(sw):
@@ -120,6 +163,12 @@ def verify_qmm_routed(rows: int) -> bool:
         and getattr(nn.QuantizedLinear, "_omlx_verify_qmm_patched", False)
         and (_verify_qmm_armed() or _row_exact_armed())
     )
+
+
+def _row_exact_tile(rows: int):
+    """``row_exact_qmv.RowsQmv`` geometry for a verify block: 4 output
+    columns per simdgroup, each decoded weight tile applied to up to 4 rows."""
+    return 4, next(d for d in (4, 3, 2, 1) if rows % d == 0)
 
 
 def _multi_linear(x, layers):
@@ -170,7 +219,7 @@ class _HCDeferred:
     The next half-layer's ``_decode_hc_pre_deferred`` recomputes h exactly
     while it loads it (and stores it, the next residual) instead of a
     separate expand dispatch; ``materialize`` runs the expand itself. ``mm``
-    is hc_expand_one's NAX comb product of ``residual`` ([HC * D] fp32).
+    is hc_expand_one's comb product of ``residual`` ([HC * D] fp32).
     """
 
     __slots__ = ("y", "residual", "post", "comb", "mm")
@@ -216,54 +265,6 @@ def _decode_hc_pre_deferred(connection, norm, x):
     post, comb, mm = dk.hc_post_mm(connection, mixes, h)
     xn = mx.depends(xn, [post])
     return xn, h, post, comb, mm
-
-
-def _array_slots(tree, slots: list) -> list:
-    """Append ``(container, key)`` for every array held in ``tree``: the items
-    of a module (a dict) and of its nested dicts and lists."""
-    items = tree.items() if isinstance(tree, dict) else enumerate(tree)
-    for key, value in items:
-        if isinstance(value, mx.array):
-            slots.append((tree, key))
-        elif isinstance(value, (dict, list)):
-            _array_slots(value, slots)
-    return slots
-
-
-def compile_ffn_block(layer, method):
-    """``mx.compile(method)`` for a decoder layer's FFN half, with the arrays
-    of the modules it reads traced as inputs rather than as constants.
-
-    MLX 0.32.2 leaks every multi-output primitive that is an intermediate of a
-    compiled trace: rewiring the trace releases the old outputs by assignment,
-    which skips the sibling-cycle break their destructor runs (fixed upstream
-    in ml-explore/mlx#4453), so each such group stays allocated together with
-    everything it references. The one-token FFN is built from such kernels
-    (router logits, the route-selecting gate/up, the HC pre/post), so with the
-    weights as trace constants every compiled MoE layer kept its routed and
-    shared gate/up weights alive after the model was unloaded: ~2.5 GB per
-    layer, 40-80 GB of GLM-5.3's 169 GB. Traced as inputs, the weights are
-    shape-only placeholders in the trace and a leaked group holds no weight
-    memory. Every call passes the same arrays, so the compiled graph and its
-    values are unchanged.
-    """
-    slots = []
-    for module in (layer.ffn_hc, layer.post_attention_layernorm, layer.mlp):
-        _array_slots(module, slots)
-    arrays = [container[key] for container, key in slots]
-
-    def traced(arrays, *args):
-        saved = [container[key] for container, key in slots]
-        for (container, key), value in zip(slots, arrays):
-            container[key] = value
-        try:
-            return method(*args)
-        finally:
-            for (container, key), value in zip(slots, saved):
-                container[key] = value
-
-    compiled = mx.compile(traced)
-    return lambda *args: compiled(arrays, *args)
 
 
 def _mla_head_proj(layer, x: mx.array) -> mx.array:
@@ -355,47 +356,6 @@ class Glm5NextForgetGate(nn.Module):
 
 def _l2norm(x: mx.array, eps: float = 1e-6) -> mx.array:
     return x * mx.rsqrt((x * x).sum(axis=-1, keepdims=True) + eps)
-
-
-def recurrent_kimi_delta(
-    query: mx.array,
-    key: mx.array,
-    value: mx.array,
-    g: mx.array,
-    beta: mx.array,
-    state: Optional[mx.array] = None,
-):
-    # Reference O(S) recurrence for Kimi Delta Attention, kept as the readable
-    # spec and the equivalence oracle for tests. The forward path runs this on
-    # the shared fused gated_delta kernel (see Glm5NextLinearAttention).
-    dt = query.dtype
-    query = _l2norm(query.astype(mx.float32))
-    key = _l2norm(key.astype(mx.float32))
-    value = value.astype(mx.float32)
-    g = g.astype(mx.float32)
-    beta = beta.astype(mx.float32)
-    B, S, H, Dk = key.shape
-    Dv = value.shape[-1]
-    query = query * (Dk**-0.5)
-    if state is None:
-        state = mx.zeros((B, H, Dk, Dv), dtype=mx.float32)
-    else:
-        state = state.astype(mx.float32)
-    outs = []
-    for i in range(S):
-        q_i = query[:, i]
-        k_i = key[:, i]
-        v_i = value[:, i]
-        g_i = mx.exp(g[:, i])[..., None]
-        b_i = beta[:, i][..., None]
-        state = state * g_i
-        kv_mem = (state * k_i[..., None]).sum(axis=-2)
-        delta = (v_i - kv_mem) * b_i
-        state = state + k_i[..., None] * delta[..., None, :]
-        out_i = (state * q_i[..., None]).sum(axis=-2)
-        outs.append(out_i)
-    out = mx.stack(outs, axis=1).astype(dt)
-    return out, state
 
 
 class KdaStepCapture:
@@ -515,6 +475,21 @@ class Glm5NextLinearAttention(nn.Module):
                 self._fs = mx.concatenate([m.scales for m in mods], axis=0)
                 self._fb = mx.concatenate([m.biases for m in mods], axis=0)
                 self._gs, self._bits = mods[0].group_size, mods[0].bits
+                # Keep the public projections for their own callers, but let
+                # them share the fused affine bank. Realize first: views of an
+                # unevaluated concat would keep the source arrays alive.
+                if getattr(mods[0], "mode", "affine") == "affine":
+                    mx.eval(self._fw, self._fs, self._fb)
+                    for field, bank in (
+                        ("weight", self._fw),
+                        ("scales", self._fs),
+                        ("biases", self._fb),
+                    ):
+                        for m, view in zip(mods, mx.split(bank, pts, axis=0)):
+                            # Concat can promote mixed metadata dtypes. An
+                            # unfused caller must keep its original dtype.
+                            if m[field].dtype == view.dtype:
+                                m[field] = view
             self._fused_ready = True
         if self._fq:
             out = fused_quantized_matmul(
@@ -587,6 +562,31 @@ class Glm5NextLinearAttention(nn.Module):
         self._split_pts = pts
         return (groups, runs)
 
+    def _build_trellis_in(self):
+        mods = [
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.forget_gate.f_a_proj,
+            self.g_a_proj,
+        ]
+        if not all(isinstance(m, trellis.TrellisLinear) for m in mods):
+            return None
+        runs = []
+        for m in mods:
+            if runs and runs[-1][0].code == m.code:
+                runs[-1].append(m)
+            else:
+                runs.append([m])
+        parts = tuple(
+            run[0] if len(run) == 1 else trellis.bank(run, f"kda_in.{i}")
+            for i, run in enumerate(runs)
+        )
+        if any(p is None for p in parts):
+            return None
+        self._split_pts = list(itertools.accumulate(m.tq_words.shape[0] for m in mods))
+        return parts
+
     def _grouped_in_proj(self, inputs):
         """``[linear_forward(m, inputs) for m in q..b]`` concatenated, with one
         matmul per quantization (each row is its own layer's matmul row)."""
@@ -599,8 +599,46 @@ class Glm5NextLinearAttention(nn.Module):
         ]
         return mx.concatenate([outs[g][..., a:b] for g, a, b in runs], axis=-1)
 
+    def _row_exact_in_proj(self, inputs):
+        """The fused (or grouped) input projection of a verify block with every
+        row's one-row decode arithmetic (``row_exact_qmv``; a float bank
+        ``rows_gemv``), so a row-exact verify row gets the projection its
+        decode step gets. None when a bank is not on a one-row ``qmv_fast``
+        layout."""
+        if self._fused_ready and not self._fq:
+            return _decode_kernels.rows_gemv(inputs, self._fw)
+        rows = getattr(self, "_rows_in_proj", None)
+        if rows is None:
+            if self._fused_ready:
+                banks = (
+                    [(self._bits, self._gs, self._fw, self._fs, self._fb)]
+                    if self._fq
+                    else []
+                )
+            else:
+                groups = self._decode_groups[0] if self._decode_groups else ()
+                banks = [(b, g, w, s, bi) for b, g, _, w, s, bi in groups]
+            rows = [
+                row_exact_qmv.rows_qmv(
+                    w, s, b, bits, gs, "affine", inputs.dtype, _row_exact_tile
+                )
+                for bits, gs, w, s, b in banks
+            ]
+            if not rows or any(r is None for r in rows):
+                rows = False
+            self._rows_in_proj = rows
+        if not rows:
+            return None
+        x = mx.contiguous(inputs)
+        outs = [r(x) for r in rows]
+        if self._fused_ready:
+            return outs[0]
+        _, runs = self._decode_groups
+        return mx.concatenate([outs[g][..., a:b] for g, a, b in runs], axis=-1)
+
     def _decode_step(self, inputs, mask, cache, capture=None):
-        """Fused layer body for one sequence and S <= 8 tokens (bit-identical).
+        """Fused layer body for one sequence and S <= 8 tokens (bit-identical),
+        or a batch decode step of up to 8 one-token rows.
 
         One kernel (``decode_kernels.kda_decode_step``) replaces the conv,
         SiLU, l2norm, gate projections, delta rule and RMSNormGated ops
@@ -615,8 +653,10 @@ class Glm5NextLinearAttention(nn.Module):
         fg = self.forget_gate
         if (
             not _DECODE_FUSION
-            or B != 1
             or not 1 <= S <= _DECODE_BLOCK
+            # Batched verify keeps the reference body: rollback_rows replays
+            # its capture tuple.
+            or (B > 1 and (S > 1 or capture is not None or B > _DECODE_BLOCK))
             or mask is not None
             or cache is None
             or getattr(cache, "lengths", None) is not None
@@ -629,12 +669,30 @@ class Glm5NextLinearAttention(nn.Module):
             self._fused_in_proj(inputs)
             if not self._fused_ready:
                 self._decode_groups = self._build_decode_groups()
-        if self._fused_ready:
-            if not self._fq:
-                return None
-            proj = fused_quantized_matmul(
-                inputs, self._fw, self._fs, self._fb, bits=self._bits, group_size=self._gs
+                object.__setattr__(self, "_trellis_in", self._build_trellis_in())
+        trellis_in = getattr(self, "_trellis_in", None)
+        if trellis_in is not None:
+            proj = mx.concatenate(
+                [part(inputs) for part in trellis_in]
+                + [linear_forward(self.b_proj, inputs)],
+                axis=-1,
             )
+        elif S > 1 and _row_exact_armed():
+            proj = self._row_exact_in_proj(inputs)
+            if proj is None:
+                return None
+        elif self._fused_ready:
+            if self._fq:
+                proj = fused_quantized_matmul(
+                    inputs,
+                    self._fw,
+                    self._fs,
+                    self._fb,
+                    bits=self._bits,
+                    group_size=self._gs,
+                )
+            else:
+                proj = inputs @ self._fw.T
         else:
             proj = self._grouped_in_proj(inputs)
             if proj is None:
@@ -776,6 +834,76 @@ class Glm5NextLinearAttention(nn.Module):
         return linear_forward(self.o_proj, out)
 
 
+def _small_selector_ok(indexer, pool, batch_size, query_rows):
+    """Validate native selection and complete pool history before advancing it."""
+    from omlx.custom_kernels.sparse_index import fast
+
+    try:
+        if not fast.has_symbol("dsa_topk_indices"):
+            return False
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+    ratio = getattr(pool, "ratio", None)
+    if ratio != indexer.index_kpool:
+        return False
+    before = indexer._processed(pool)
+    plen = indexer._pool_lengths(pool)
+    rem = getattr(pool, "remainder", None)
+    values = []
+    for v in (before, plen, rem):
+        if isinstance(v, list):
+            if len(v) != batch_size:
+                return False
+            values.append(v)
+        elif isinstance(v, int) and batch_size == 1:
+            values.append([v])
+        else:
+            return False
+    before, plen, rem = values
+    if any(
+        p < 0 or n != p // ratio or t != p % ratio for p, n, t in zip(before, plen, rem)
+    ):
+        return False
+    # The quotient formula is valid only after proving complete history above.
+    future_extent = max((p + query_rows) // ratio for p in before)
+    return min(indexer.index_topk // ratio, future_extent) == _NATIVE_RADIX_TOPK_WINDOWS
+
+
+def _batched_rows(pool, kv, batch_size: int, query_rows: int):
+    """Per-row ``processed`` for the batched path, or None when a row is
+    right-padded inside the block or the KV left padding is not per row."""
+    processed = Glm5NextIndexer._processed(pool)
+    if not isinstance(processed, list):
+        processed = [int(processed)] * batch_size
+    if len(processed) != batch_size:
+        return None
+    lengths = getattr(pool, "_lengths", None)
+    if isinstance(lengths, list) and (
+        len(lengths) != batch_size
+        or any(length - p < query_rows for length, p in zip(lengths, processed))
+    ):
+        return None
+    lp = getattr(kv, "left_padding", None)
+    if lp is not None and (not isinstance(lp, mx.array) or lp.shape != (batch_size,)):
+        return None
+    return processed
+
+
+def _row_lists(before, after, pool_lengths, batch_size: int, query_rows: int):
+    """(before, pool_lengths) per-row lists after the pool advanced, or None."""
+    if not isinstance(before, list):
+        before = [int(before)] * batch_size
+    if not isinstance(after, list):
+        after = [int(after)] * batch_size
+    if not isinstance(pool_lengths, list):
+        pool_lengths = [int(pool_lengths)] * batch_size
+    if not (len(before) == len(after) == len(pool_lengths) == batch_size):
+        return None
+    if any(a - b != query_rows for a, b in zip(after, before)):
+        return None
+    return before, pool_lengths
+
+
 class Glm5NextIndexer(nn.Module):
     def __init__(self, args: TextConfig):
         super().__init__()
@@ -802,6 +930,12 @@ class Glm5NextIndexer(nn.Module):
         kp = self.index_kpool
         if S == 0:
             return mx.zeros((B, 0, hd), dtype=keys.dtype)
+        if _DECODE_FUSION:
+            pooled = _decode_kernels.pool_compress(
+                keys, gate_scores, self.index_kpool_compress_ape
+            )
+            if pooled is not None:
+                return pooled
         usable = (S // kp) * kp
         keys = keys[:, :usable].reshape(B, -1, kp, hd)
         gate_scores = gate_scores[:, :usable].reshape(B, -1, kp, hd)
@@ -834,14 +968,43 @@ class Glm5NextIndexer(nn.Module):
         ):
             return None
         try:
-            from omlx.custom_kernels.glm_moe_dsa import fast
+            from omlx.custom_kernels.sparse_index import fast
 
+            qt = q.transpose(0, 2, 1, 3)
+            # On M3 and newer GPUs _fast_short_select serves one sequence's
+            # decode and verify rows (up to _DECODE_BLOCK) with scores that
+            # replay this padded tile bit for bit, so for those shapes the
+            # tile stays this general path's exact reference.
+            fused_reference = (
+                q.shape[0] == 1
+                and q.shape[1] <= _DECODE_BLOCK
+                and _decode_kernels.fused_decode_supported()
+            )
+            if (
+                q.shape[1] == 1
+                and not fused_reference
+                and pool_keys.shape[1] >= _NATIVE_DECODE_MIN_POOL
+                and fast.has_symbol("dsa_decode_scores")
+            ):
+                # Decode should not pay for a 64-row prefill tile.
+                # The kernel assumes a unit-stride last axis at eval; its
+                # graph-time check cannot detect lazy transposed views. This
+                # guard can also copy capacity-backed and batched pool slices.
+                keys = mx.contiguous(pool_keys)[:, None]
+                return fast.dsa_decode_scores(
+                    qt, keys, weights.reshape(weights.shape[0], self.n_heads)
+                )[:, 0]
+            if q.shape[0] > 1 and q.shape[1] < 32:
+                # Short batched chunks: the 64-row tile loses to the MLX
+                # matmul below roughly 32-48 rows on M3 Ultra. One sequence
+                # keeps the tile, whose fp32 head sum the bf16 chain does not
+                # match.
+                return None
             if not fast.has_symbol("dsa_indexer_scores"):
                 return None
-            qt = q.transpose(0, 2, 1, 3)
             keys = pool_keys[:, None]
-            q_pad = (-qt.shape[2]) % 64
-            k_pad = (-keys.shape[2]) % 64
+            q_pad = (-qt.shape[2]) % _NATIVE_INDEXER_MATRIX_TILE_ROWS
+            k_pad = (-keys.shape[2]) % _NATIVE_INDEXER_MATRIX_TILE_ROWS
             if q_pad:
                 qt = mx.pad(qt, [(0, 0), (0, 0), (0, q_pad), (0, 0)])
                 weights = mx.pad(weights, [(0, 0), (0, q_pad), (0, 0)])
@@ -868,7 +1031,7 @@ class Glm5NextIndexer(nn.Module):
         if topk != 512:
             return None
         try:
-            from omlx.custom_kernels.glm_moe_dsa import fast
+            from omlx.custom_kernels.sparse_index import fast
 
             if fast.has_symbol("dsa_topk_indices"):
                 return fast.dsa_topk_indices(scores[:, None], topk)[:, 0]
@@ -882,13 +1045,15 @@ class Glm5NextIndexer(nn.Module):
     ):
         """Decode/verify (S <= 8, one sequence) selection on fused kernels.
 
-        Same scores, top-k kernel and index expansion as the general path;
-        see ``decode_kernels.dsa_decode_scores``.  Returns None to fall back.
+        Same scores, top-k order and index expansion as the general path;
+        see ``decode_kernels.dsa_decode_scores`` and ``dsa_select_topk``.
+        Returns None to fall back.
         """
-        from omlx.custom_kernels.glm_moe_dsa import fast
+        from omlx.custom_kernels.sparse_index import fast
 
-        # The fused top-k follows native ordering, not the argpartition fallback.
-        if not fast.has_symbol("dsa_topk_indices"):
+        # The fused top-k follows the native kernel's order (which covers
+        # select_k == 512 only), not the argpartition fallback.
+        if select_k != 512 or not fast.has_symbol("dsa_topk_indices"):
             return None
         if isinstance(before, list):
             if len(before) != 1 or after[0] - before[0] != S:
@@ -902,8 +1067,7 @@ class Glm5NextIndexer(nn.Module):
         weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
         weights = (weights * self.weight_scale).astype(q.dtype)
         if (
-            select_k == 512
-            and self.n_heads == 32
+            self.n_heads == 32
             and self.head_dim == 128
             and q.dtype == mx.bfloat16
             and pool_keys.dtype == mx.bfloat16
@@ -920,17 +1084,12 @@ class Glm5NextIndexer(nn.Module):
             )
         if scores is None:
             return None
-        # Same output as the native top-k (which covers select_k == 512 only).
-        selected = dk.dsa_topk_rows(scores, select_k) if select_k == 512 else None
-        if selected is None:
-            selected = self._native_topk(scores, select_k)
-        if selected is None:
-            return None
         left_padding = getattr(kv_cache, "left_padding", None)
         if left_padding is None:
             left_padding = mx.zeros((1,), dtype=mx.int32)
-        return dk.dsa_expand_topk(
-            selected,
+        return dk.dsa_select_topk(
+            scores,
+            select_k,
             before,
             pool_lengths,
             left_padding,
@@ -938,6 +1097,93 @@ class Glm5NextIndexer(nn.Module):
             self.index_kpool - 1 if tail_on else 0,
             output_width,
         )
+
+    def _gate_scores(self, x):
+        """Pool gate scores ``x @ index_kpool_compress_gate.T``. A row-exact
+        verify block gives every row its one-token gemv arithmetic (a
+        multi-row matmul sums in another order)."""
+        gate = self.index_kpool_compress_gate
+        if _row_exact_armed():
+            scores = _decode_kernels.rows_gemv(x, gate)
+            if scores is not None:
+                return scores
+        return x @ gate.swapaxes(-1, -2)
+
+    def small_windows(self, x, qr, cache, projected=None):
+        """Advance the pool and select top-k windows for one sequence.
+        Returns (windows [S, 512], tokens before, pooled windows), or None
+        for the dense bypass."""
+        batch_size, query_rows, _ = x.shape
+        q_raw, k_raw, w_raw = projected if projected is not None else (None, None, None)
+        if q_raw is None:
+            q_raw = linear_forward(self.wq_b, qr)
+        if k_raw is None:
+            k_raw = linear_forward(self.wk, x)
+        q = q_raw.reshape(batch_size, query_rows, self.n_heads, self.head_dim)
+        k = self.k_norm(k_raw).reshape(batch_size, query_rows, self.head_dim)
+        gate_scores = self._gate_scores(x)
+        before = self._processed(cache)
+        ready_k, ready_gate, _ = cache.accumulate_windows(k, gate_scores, before)
+        pool_keys = cache.update_and_fetch(self._compress_windows(ready_k, ready_gate))
+        after = self._processed(cache)
+        if getattr(self, "bypass_short", True) and after <= self.index_topk:
+            return None
+        weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
+        weights = (weights * self.weight_scale).astype(q.dtype)
+        scores = small_scores(q, pool_keys, weights, before, self.index_kpool)
+        select_k = min(self.index_topk // self.index_kpool, pool_keys.shape[1])
+        selected = native_topk_required(self._native_topk, scores, select_k)
+        return selected[0], before, pool_keys.shape[1]
+
+    def small_windows_batched(self, x, qr, cache, kv_cache, projected=None):
+        """Batched small_windows. Returns (windows [B, S, 512], rows [B, 3]
+        of (pooled windows, tokens before, KV left padding)), or None."""
+        batch_size, query_rows, _ = x.shape
+        q_raw, k_raw, w_raw = projected if projected is not None else (None, None, None)
+        if q_raw is None:
+            q_raw = linear_forward(self.wq_b, qr)
+        if k_raw is None:
+            k_raw = linear_forward(self.wk, x)
+        q = q_raw.reshape(batch_size, query_rows, self.n_heads, self.head_dim)
+        k = self.k_norm(k_raw).reshape(batch_size, query_rows, self.head_dim)
+        gate_scores = self._gate_scores(x)
+        before = self._processed(cache)
+        offset = (
+            mx.array(before, dtype=mx.int32) if isinstance(before, list) else before
+        )
+        ready_k, ready_gate, _ = cache.accumulate_windows(k, gate_scores, offset)
+        pool_keys = cache.update_and_fetch(self._compress_windows(ready_k, ready_gate))
+        after = self._processed(cache)
+        total_max = max(after) if isinstance(after, list) else after
+        if getattr(self, "bypass_short", True) and total_max <= self.index_topk:
+            return None
+        rows = _row_lists(
+            before, after, self._pool_lengths(cache), batch_size, query_rows
+        )
+        if rows is None:
+            # _batched_fused_ok admits only states where every row advances S.
+            raise RuntimeError("GLM-5.3 batched DSA: a row did not advance by S tokens")
+        before, plen = rows
+        weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
+        weights = (weights * self.weight_scale).astype(q.dtype)
+        selected, _ = batched_windows(
+            self, q, pool_keys, weights, before, plen, self._native_topk, cache
+        )
+        lp = getattr(kv_cache, "left_padding", None)
+        lp = (
+            mx.zeros((batch_size,), dtype=mx.int32)
+            if lp is None
+            else lp.astype(mx.int32)
+        )
+        rows = mx.stack(
+            [
+                mx.array(plen, dtype=mx.int32),
+                mx.array(before, dtype=mx.int32),
+                lp,
+            ],
+            axis=1,
+        )
+        return selected.astype(mx.int32), rows
 
     def __call__(
         self, x, qr, mask, cache=None, kv_cache=None, score_from=0, projected=None
@@ -952,7 +1198,7 @@ class Glm5NextIndexer(nn.Module):
             k_raw = linear_forward(self.wk, x)
         q = q_raw.reshape(B, S, self.n_heads, self.head_dim)
         k = self.k_norm(k_raw).reshape(B, S, self.head_dim)
-        gate_scores = x @ self.index_kpool_compress_gate.swapaxes(-1, -2)
+        gate_scores = self._gate_scores(x)
 
         if cache is not None:
             before = self._processed(cache)
@@ -1264,6 +1510,120 @@ class Glm5NextSparseAttention(nn.Module):
             out = mx.concatenate(outs, axis=2)
         return out.transpose(0, 2, 1, 3).reshape(q.shape[0], rows, -1)
 
+    def _decode_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
+        idx_cache = cache[1] if cache is not None else None
+        return bool(
+            _SMALL_QUERY_INDEXER
+            and batch_size == 1
+            and 1 <= query_rows <= _SMALL_QUERY_VERIFY_ROWS
+            and not dense_rows
+            and idx_cache is not None
+            and cache[0] is not None
+            and q.shape[:3] == (batch_size, self.num_heads, query_rows)
+            and q.shape[-1] == self.q_head_dim
+            and not isinstance(self.indexer._processed(idx_cache), list)
+            and getattr(cache[0], "left_padding", None) is None
+            and q.dtype in (mx.float16, mx.bfloat16)
+            and self.indexer.index_kpool == 4
+            and self.indexer.index_kpool_always_select_tail
+            and self.indexer.head_dim % 4 == 0
+            and self.kv_lora_rank % 128 == 0
+            and self.num_heads % 16 == 0
+            and self.num_heads <= 64
+            and _small_selector_ok(self.indexer, idx_cache, batch_size, query_rows)
+            and nax_sparse_mla_available()
+        )
+
+    def _batched_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
+        """Batched / left-padded counterpart of _decode_fused_ok."""
+        if not (
+            _SMALL_QUERY_INDEXER
+            and 1 <= query_rows <= _SMALL_QUERY_VERIFY_ROWS
+            and not dense_rows
+            and cache is not None
+            and cache[0] is not None
+            and cache[1] is not None
+            and getattr(cache[0], "keys", None) is not None
+            and cache[0].keys.shape[:2] == (batch_size, 1)
+            and cache[0].keys.shape[-1] == self.kv_lora_rank
+            and q.shape[:3] == (batch_size, self.num_heads, query_rows)
+            and q.shape[-1] == self.q_head_dim
+            and q.dtype in (mx.float16, mx.bfloat16)
+            and self.indexer.index_kpool == 4
+            and self.indexer.index_kpool_always_select_tail
+            and self.indexer.head_dim % 4 == 0
+            and self.num_heads % 16 == 0
+            and self.num_heads <= 64
+            and self.kv_lora_rank % 128 == 0
+        ):
+            return False
+        if _batched_rows(cache[1], cache[0], batch_size, query_rows) is None:
+            return False
+        return (
+            _small_selector_ok(self.indexer, cache[1], batch_size, query_rows)
+            and nax_sparse_mla_available()
+        )
+
+    def _decode_fused(
+        self, q, kv_latent, cache, windows, before, n_pool, q_latent=None, mask=None
+    ):
+        """Decode/verify attention over top-k windows in two kernels."""
+        batch_size, heads, query_rows, _ = q.shape
+        if q_latent is None:
+            q_latent = self.embed_q(q)
+        out = sparse_mla_decode(
+            q_latent.astype(kv_latent.dtype),
+            kv_latent,
+            windows,
+            before,
+            n_pool,
+            self.scale,
+            mask=mask,
+        )
+        if cache[1].pooled is not None:
+            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
+            if deps:
+                cache[0].keys = mx.depends(cache[0].keys, deps)
+        out = self.unembed_out(out)
+        return self._finish(
+            out.transpose(0, 2, 1, 3).reshape(batch_size, query_rows, -1), None
+        )
+
+    def _decode_fused_batched(
+        self, q, kv_latent, cache, windows, rows, q_latent=None, mask=None
+    ):
+        """Batched decode/verify attention over each row's top-k windows."""
+        batch_size, heads, query_rows, _ = q.shape
+        if q_latent is None:
+            q_latent = self.embed_q(q)
+        kv_length = kv_latent.shape[2]
+        kv_buf = cache[0].keys
+        if not (
+            kv_buf.ndim == 4
+            and kv_buf.shape[:2] == (batch_size, 1)
+            and kv_buf.shape[2] >= kv_length
+            and kv_buf.shape[3] == kv_latent.shape[3]
+            and kv_buf.dtype == kv_latent.dtype
+        ):
+            kv_buf = kv_latent
+        out = sparse_mla_decode_batched(
+            q_latent.astype(kv_latent.dtype),
+            kv_buf,
+            kv_length,
+            windows,
+            rows,
+            self.scale,
+            mask=mask,
+        )
+        if cache[1].pooled is not None:
+            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
+            if deps:
+                cache[0].keys = mx.depends(cache[0].keys, deps)
+        out = self.unembed_out(out)
+        return self._finish(
+            out.transpose(0, 2, 1, 3).reshape(batch_size, query_rows, -1), None
+        )
+
     def _finish(self, flat, out_dense):
         if out_dense is not None:
             flat = mx.concatenate([out_dense, flat], axis=1)
@@ -1327,15 +1687,105 @@ class Glm5NextSparseAttention(nn.Module):
         else:
             cache = [None] * 2
 
-        topk_indices = self.indexer(
-            x,
-            qr,
-            mask,
-            cache=cache[1],
-            kv_cache=cache[0],
-            score_from=dense_rows,
-            projected=indexer_projected,
+        split_k_inputs_ok = (
+            _DSA_DECODE_FUSED
+            and kv_latent.dtype in (mx.float16, mx.bfloat16)
+            and supports_sparse_mla_mask(mask, B, L, kv_latent.shape[2])
         )
+        scalar_small = self._decode_fused_ok(B, L, dense_rows, cache, q)
+        batch_small = not scalar_small and self._batched_fused_ok(
+            B, L, dense_rows, cache, q
+        )
+        small_inputs_ok = False
+        if (scalar_small or batch_small) and x.dtype == q.dtype and qr.dtype == q.dtype:
+            # Resolve missing projections before mutating the indexer pool.
+            # Unsupported actual outputs are reused by the general path.
+            parts = list(indexer_projected or (None, None, None))
+            for i, (layer, value) in enumerate(
+                (
+                    (self.indexer.wq_b, qr),
+                    (self.indexer.wk, x),
+                    (self.indexer.weights_proj, x),
+                )
+            ):
+                if parts[i] is None:
+                    parts[i] = linear_forward(layer, value)
+            indexer_projected = tuple(parts)
+            expected = (
+                self.indexer.n_heads * self.indexer.head_dim,
+                self.indexer.head_dim,
+                self.indexer.n_heads,
+            )
+            pooled = getattr(cache[1], "pooled", None)
+            small_inputs_ok = (
+                pooled is not None
+                and pooled.shape[0] == B
+                and pooled.shape[-1] == self.indexer.head_dim
+                and pooled.dtype == q.dtype
+                and all(
+                    value.dtype == q.dtype and value.shape == (B, L, width)
+                    for value, width in zip(parts, expected)
+                )
+            )
+        if small_inputs_ok and scalar_small:
+            picked = self.indexer.small_windows(
+                x, qr, cache[1], projected=indexer_projected
+            )
+            if picked is not None:
+                windows, before, plen = picked
+                if split_k_inputs_ok:
+                    return self._decode_fused(
+                        q,
+                        kv_latent,
+                        cache,
+                        windows,
+                        before,
+                        plen,
+                        q_latent=q_latent_early,
+                        mask=mask,
+                    )
+                topk_indices = expand_windows(self.indexer, windows[None], before, plen)
+            else:
+                # The pool advanced; None is dense bypass, never indexer retry.
+                topk_indices = None
+        elif small_inputs_ok and batch_small:
+            before = self.indexer._processed(cache[1])
+            picked = self.indexer.small_windows_batched(
+                x, qr, cache[1], cache[0], projected=indexer_projected
+            )
+            if picked is not None:
+                windows, rows = picked
+                if split_k_inputs_ok:
+                    return self._decode_fused_batched(
+                        q,
+                        kv_latent,
+                        cache,
+                        windows,
+                        rows,
+                        q_latent=q_latent_early,
+                        mask=mask,
+                    )
+                # Host metadata was validated before dispatch; avoid a device sync.
+                plen = self.indexer._pool_lengths(cache[1])
+                topk_indices = expand_windows(
+                    self.indexer,
+                    windows,
+                    before,
+                    plen,
+                    getattr(cache[0], "left_padding", None),
+                )
+            else:
+                topk_indices = None
+        else:
+            topk_indices = self.indexer(
+                x,
+                qr,
+                mask,
+                cache=cache[1],
+                kv_cache=cache[0],
+                score_from=dense_rows,
+                projected=indexer_projected,
+            )
         out_dense = None
         if dense_rows and topk_indices is not None:
             # The leading rows' selection was the causal prefix: dense SDPA over
@@ -1349,14 +1799,27 @@ class Glm5NextSparseAttention(nn.Module):
                 mask = mask[..., dense_rows:, :]
         attn_mask = mask
         q_latent = q_latent_early
+        if (
+            1 < L <= _DECODE_BLOCK
+            and B == 1
+            and out_dense is None
+            and _row_exact_armed()
+        ):
+            return self._finish(
+                self._rows_attention(q, kv_latent, topk_indices, cache, mask), None
+            )
         if topk_indices is not None:
             Kv = kv_latent.shape[2]
             valid_sel = topk_indices >= 0
             gathered = None
             if L == 1 and mask is None and _DECODE_FUSION:
-                gathered = _decode_kernels.dsa_gather_selected(
-                    kv_latent, topk_indices[:, :, 0, :]
+                rows = topk_indices[:, :, 0, :]
+                attended = self._selected_decode_attention(
+                    q, q_latent, kv_latent, rows, cache
                 )
+                if attended is not None:
+                    return self._finish(attended, out_dense)
+                gathered = _decode_kernels.dsa_gather_selected(kv_latent, rows)
             if gathered is not None:
                 kv_latent, attn_mask = gathered
             elif L == 1:
@@ -1401,8 +1864,9 @@ class Glm5NextSparseAttention(nn.Module):
                     q_latent, kv_latent_native, topk_indices, self.scale
                 )
                 if output is None and Kv >= 4096:
-                    q_pe = mx.zeros(q_latent.shape[:-1] + (64,), dtype=native_dtype)
-                    k_pe = mx.zeros(kv_latent.shape[:-1] + (64,), dtype=native_dtype)
+                    # NoPE: zero-width rope parts select the latent-only kernel.
+                    q_pe = mx.zeros(q_latent.shape[:-1] + (0,), dtype=native_dtype)
+                    k_pe = mx.zeros(kv_latent.shape[:-1] + (0,), dtype=native_dtype)
                     output = sparse_mla_attention(
                         q_latent,
                         q_pe,
@@ -1475,6 +1939,33 @@ class Glm5NextSparseAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self._finish(output, out_dense)
 
+    def _selected_decode_attention(self, q, q_latent, kv_latent, rows, cache):
+        """One token's attention over its selected rows ``rows`` [B, 1, W]
+        (pre-o_proj flat): ``decode_kernels.dsa_decode_attention``, the
+        gather + SDPA fallback arithmetic. None when not covered."""
+        if not _decode_kernels.dsa_decode_attention_supported(
+            self.num_heads, kv_latent.shape[-1], kv_latent.dtype
+        ):
+            return None
+        if q_latent is None:
+            q_latent = _mla_head_proj(self.embed_q, q)
+        out = _decode_kernels.dsa_decode_attention(
+            q_latent, kv_latent, rows, self.scale
+        )
+        if out is None:
+            return None
+        if (
+            cache is not None
+            and cache[0] is not None
+            and cache[1] is not None
+            and cache[1].pooled is not None
+        ):
+            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
+            if deps:
+                cache[0].keys = mx.depends(cache[0].keys, deps)
+        out = _mla_head_proj(self.unembed_out, out)
+        return out.transpose(0, 2, 1, 3).reshape(q.shape[0], 1, -1)
+
     def _decode_projections(self, x, cache):
         """Decode/verify (B == 1, L <= 8) projections, one dispatch per input
         and quantization.
@@ -1512,32 +2003,153 @@ class Glm5NextSparseAttention(nn.Module):
         )
         return qr, qr_outs[0], outs[1], indexer_projected
 
-    def _gathered_attention(self, q, kv_latent, topk_indices):
-        """Latent-space gather for short query blocks; returns pre-o_proj flat."""
+    def _rows_attention(self, q, kv_latent, topk_indices, cache, mask):
+        """A row-exact verify block's attention (pre-o_proj flat): each row
+        runs its one-token decode step's operations on the keys that step
+        held (the selected windows gathered from, or the whole of, the cache
+        prefix up to the row) with that step's mask, so it matches the step
+        bit for bit. A plain cache's step has no mask; a batch cache's step
+        has its row of this block's mask over the keys it held."""
         B, H, L, _ = q.shape
         Kv = kv_latent.shape[2]
+        indexer = self.indexer
+        after = indexer._processed(cache[1]) if topk_indices is not None else 0
+        if isinstance(after, list):
+            after = after[0]
+        plain = getattr(cache[0], "left_padding", None) is None
+        fused = self._selected_rows_attention(
+            q, kv_latent, topk_indices, mask, after, plain
+        )
+        if fused is not None:
+            return fused
+        rows = []
+        for r in range(L):
+            kv_len = Kv - L + r + 1
+            kv = kv_latent[:, :, :kv_len]
+            attn_mask = None if plain or mask is None else mask[..., r : r + 1, :kv_len]
+            # The row's own decode step skipped selection up to index_topk.
+            selects = topk_indices is not None and not (
+                getattr(indexer, "bypass_short", True)
+                and after - L + r + 1 <= indexer.index_topk
+            )
+            if selects:
+                idx = topk_indices[:, :, r, :]
+                gathered = None
+                if attn_mask is None and _DECODE_FUSION:
+                    gathered = _decode_kernels.dsa_gather_selected(kv, idx)
+                if gathered is None:
+                    clamped = mx.clip(idx, 0, kv_len - 1)
+                    take = clamped[..., None]
+                    kv = mx.take_along_axis(
+                        kv,
+                        mx.broadcast_to(take, take.shape[:-1] + (kv.shape[-1],)),
+                        axis=2,
+                    )
+                    sel_mask = (idx >= 0)[:, :, None, :]
+                    if attn_mask is not None and attn_mask.dtype == mx.bool_:
+                        mkeys = attn_mask.reshape(B, -1, kv_len)[:, 0, :]
+                        keep = mx.take_along_axis(
+                            mx.broadcast_to(
+                                mkeys[:, None, :], (B, clamped.shape[1], kv_len)
+                            ),
+                            clamped,
+                            axis=-1,
+                        )
+                        sel_mask = sel_mask & keep[:, :, None, :]
+                    gathered = kv, sel_mask
+                kv, attn_mask = gathered
+            q_r = _mla_head_proj(self.embed_q, q[:, :, r : r + 1])
+            out = scaled_dot_product_attention(
+                q_r, kv, kv, cache=cache, scale=self.scale, mask=attn_mask
+            )
+            rows.append(_mla_head_proj(self.unembed_out, out))
+        output = mx.concatenate(rows, axis=2)
+        return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+
+    def _selected_rows_attention(self, q, kv_latent, topk_indices, mask, after, plain):
+        """``_rows_attention`` for a block whose rows all select: each row's
+        decode-step attention over its selected rows, all rows in one
+        ``decode_kernels.dsa_attention_rows`` (its gather + SDPA fallback
+        arithmetic). None when a row skips selection or not covered."""
+        B, H, L, _ = q.shape
+        Kv = kv_latent.shape[2]
+        indexer = self.indexer
+        if (
+            topk_indices is None
+            or B != 1
+            or not _DECODE_FUSION
+            or not _decode_kernels.dsa_attention_rows_supported(
+                H, kv_latent.shape[-1], topk_indices.shape[-1], kv_latent.dtype
+            )
+            or (
+                getattr(indexer, "bypass_short", True)
+                and after - L + 1 <= indexer.index_topk
+            )
+        ):
+            return None
+        lens = [Kv - L + r + 1 for r in range(L)]
+        idx = topk_indices[0, 0]
+        valid = None
+        if not plain and mask is not None:
+            if mask.dtype != mx.bool_:
+                return None
+            # The row's mask over the keys its step held, at the clamped rows.
+            keys = mx.broadcast_to(mask, (B, 1, L, Kv)).reshape(L, Kv)
+            clamped = mx.minimum(
+                mx.maximum(idx, 0), mx.array(lens, dtype=mx.int32)[:, None] - 1
+            )
+            valid = (idx >= 0) & mx.take_along_axis(keys, clamped, axis=-1)
+        q_lat = mx.concatenate(
+            [_mla_head_proj(self.embed_q, q[:, :, r : r + 1]) for r in range(L)], axis=2
+        )
+        out = _decode_kernels.dsa_attention_rows(
+            q_lat[0].transpose(1, 0, 2),
+            kv_latent[0, 0],
+            idx,
+            mx.array(lens, dtype=mx.int32),
+            self.scale,
+            valid,
+        )
+        if out is None:
+            return None
+        rows = [
+            _mla_head_proj(self.unembed_out, out[r][None, :, None, :]) for r in range(L)
+        ]
+        output = mx.concatenate(rows, axis=2)
+        return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+
+    def _gathered_attention(self, q, kv_latent, topk_indices):
+        """Short-block sparse attention, with a gather fallback; pre-o_proj flat."""
+        B, H, L, _ = q.shape
         dim = kv_latent.shape[-1]
-        selected = topk_indices[:, 0]
-        topk = selected.shape[-1]
         q_embedded = self.embed_q(q)
-        clamped = mx.clip(selected, 0, Kv - 1)
-        gathered = mx.take_along_axis(
-            mx.broadcast_to(kv_latent[:, 0, None], (B, L, Kv, dim)),
-            mx.broadcast_to(clamped[..., None], (B, L, topk, dim)),
-            axis=2,
+        # NAX reads the selected latent rows in place (the indexer already
+        # excludes future keys); FP32 and batched inputs take the gather path.
+        output = sparse_mla_attention_nax(
+            q_embedded, kv_latent, topk_indices, self.scale
         )
-        q_latent = q_embedded.transpose(0, 2, 1, 3).reshape(B * L, H, 1, dim)
-        gathered = gathered.reshape(B * L, 1, topk, dim)
-        valid = (selected >= 0).reshape(B * L, 1, 1, topk)
-        output = scaled_dot_product_attention(
-            q_latent,
-            gathered,
-            gathered,
-            cache=None,
-            scale=self.scale,
-            mask=valid,
-        )
-        output = output.reshape(B, L, H, dim).transpose(0, 2, 1, 3)
+        if output is None:
+            Kv = kv_latent.shape[2]
+            selected = topk_indices[:, 0]
+            topk = selected.shape[-1]
+            clamped = mx.clip(selected, 0, Kv - 1)
+            gathered = mx.take_along_axis(
+                mx.broadcast_to(kv_latent[:, 0, None], (B, L, Kv, dim)),
+                mx.broadcast_to(clamped[..., None], (B, L, topk, dim)),
+                axis=2,
+            )
+            q_latent = q_embedded.transpose(0, 2, 1, 3).reshape(B * L, H, 1, dim)
+            gathered = gathered.reshape(B * L, 1, topk, dim)
+            valid = (selected >= 0).reshape(B * L, 1, 1, topk)
+            output = scaled_dot_product_attention(
+                q_latent,
+                gathered,
+                gathered,
+                cache=None,
+                scale=self.scale,
+                mask=valid,
+            )
+            output = output.reshape(B, L, H, dim).transpose(0, 2, 1, 3)
         output = self.unembed_out(output).transpose(0, 2, 1, 3).reshape(B, L, -1)
         return output
 
@@ -1571,6 +2183,56 @@ class Glm5NextMLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
+        self._fused_gu_ready = None
+
+    def _fused_gate_up(self, x: mx.array):
+        if self._fused_gu_ready is None:
+            g, u = self.gate_proj, self.up_proj
+            if (
+                isinstance(g, nn.QuantizedLinear)
+                and isinstance(u, nn.QuantizedLinear)
+                and getattr(g, "mode", "affine") == "affine"
+                and getattr(u, "mode", "affine") == "affine"
+                and "bias" not in g
+                and "bias" not in u
+                and g.get("biases") is not None
+                and u.get("biases") is not None
+                and (g.bits, g.group_size) == (u.bits, u.group_size)
+                and g.weight.shape == u.weight.shape
+                and g.scales.dtype == u.scales.dtype
+                and g.biases.dtype == u.biases.dtype
+            ):
+                inter = g.weight.shape[0]
+                fw = mx.concatenate([g.weight, u.weight], axis=0)
+                fs = mx.concatenate([g.scales, u.scales], axis=0)
+                fb = mx.concatenate([g.biases, u.biases], axis=0)
+                mx.eval(fw, fs, fb)
+                for field, bank in (("weight", fw), ("scales", fs), ("biases", fb)):
+                    gv, uv = mx.split(bank, [inter], axis=0)
+                    if g[field].dtype == gv.dtype:
+                        g[field] = gv
+                    if u[field].dtype == uv.dtype:
+                        u[field] = uv
+                self._gu_inter = inter
+                self._gu_w = fw
+                self._gu_s = fs
+                self._gu_b = fb
+                self._gu_bits = int(g.bits)
+                self._gu_gs = int(g.group_size)
+                self._fused_gu_ready = True
+            else:
+                self._fused_gu_ready = False
+        if not self._fused_gu_ready:
+            return None
+        out = fused_quantized_matmul(
+            x,
+            self._gu_w,
+            self._gu_s,
+            self._gu_b,
+            bits=self._gu_bits,
+            group_size=self._gu_gs,
+        )
+        return mx.split(out, [self._gu_inter], axis=-1)
 
     def __call__(self, x: mx.array) -> mx.array:
         if (
@@ -1585,8 +2247,12 @@ class Glm5NextMLP(nn.Module):
             )
             if act is not None:
                 return linear_forward(self.down_proj, act.reshape(1, 1, -1))
-        gate = linear_forward(self.gate_proj, x)
-        up = linear_forward(self.up_proj, x)
+        fused = None if x.ndim < 2 or x.shape[-2] <= 1 else self._fused_gate_up(x)
+        if fused is not None:
+            gate, up = fused
+        else:
+            gate = linear_forward(self.gate_proj, x)
+            up = linear_forward(self.up_proj, x)
         if self.limit is not None:
             return linear_forward(
                 self.down_proj, _clamped_swiglu(up, gate, float(self.limit))
@@ -1609,35 +2275,17 @@ class Glm5NextMoEGate(nn.Module):
         if (
             _DECODE_FUSION
             and x.ndim == 3
-            and x.shape[:2] == (1, 1)
-            and self.n_group == 1
-        ):
-            # One token: the reference logits come from the one-row fp32
-            # gemv, which the fused router reproduces (multi-row calls use
-            # a different matmul and keep the reference path).
-            routed = _decode_kernels.moe_router(
-                x.reshape(1, -1),
-                self.weight,
-                self.e_score_correction_bias,
-                self.top_k,
-                self.routed_scaling_factor,
-                self.norm_topk_prob,
-            )
-            if routed is not None:
-                indices, scores = routed
-                return indices.reshape(1, 1, -1), scores.reshape(1, 1, -1)
-        if (
-            _DECODE_FUSION
-            and x.ndim == 3
             and x.shape[0] == 1
-            and 2 <= x.shape[1] <= _DECODE_BLOCK
+            and 1 <= x.shape[1] <= _DECODE_BLOCK
             and self.n_group == 1
         ):
-            # Verify block: the reference logits come from MLX's NAX split-K
-            # GEMM, which moe_router_rows reproduces op for op.
-            routed = _decode_kernels.moe_router_rows(
-                x.reshape(x.shape[1], -1),
-                self.weight,
+            # Every row uses the one-token fp32 gemv arithmetic, so verify
+            # rows route like their decode steps. The stock block GEMM uses
+            # TF32 on NAX and can pick other experts.
+            rows = x.shape[1]
+            routed = _decode_kernels.moe_router(
+                x.reshape(rows, -1),
+                _decode_kernels.router_weights(self),
                 self.e_score_correction_bias,
                 self.top_k,
                 self.routed_scaling_factor,
@@ -1645,7 +2293,7 @@ class Glm5NextMoEGate(nn.Module):
             )
             if routed is not None:
                 indices, scores = routed
-                return indices.reshape(1, x.shape[1], -1), scores.reshape(1, x.shape[1], -1)
+                return indices.reshape(1, rows, -1), scores.reshape(1, rows, -1)
         logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
         return group_expert_select(
             logits,
@@ -1685,12 +2333,35 @@ class Glm5NextMoE(nn.Module):
         y = self._decode_experts(x, indices, scores)
         if y is not None:
             return y
-        y = self.switch_mlp(x, indices, scores=scores, weighted_sum=True)
+        y = self._trellis_experts(x, indices, scores)
+        if y is not None:
+            return y
+        # A row-exact verify block combines its tokens' routes as their decode
+        # steps do (below), not with the sorted routes' weighted-sum kernel.
+        y = self.switch_mlp(
+            x, indices, scores=scores, weighted_sum=not _row_exact_armed()
+        )
         if y.ndim == x.ndim + 1:
             y = (y * scores[..., None]).sum(axis=-2).astype(x.dtype)
         if self.shared_experts is not None:
             y = y + self.shared_experts(x)
         return y
+
+    def _trellis_experts(self, x, indices, scores):
+        block = getattr(self, "_trellis_block", None)
+        if block is None:
+            sw, shared = self.switch_mlp, self.shared_experts
+            block = (
+                isinstance(sw, trellis.TrellisExperts)
+                and shared is not None
+                and trellis.fold_shared(
+                    sw,
+                    (shared.gate_proj, shared.up_proj, shared.down_proj),
+                    indices.shape[-1],
+                )
+            ) or False
+            object.__setattr__(self, "_trellis_block", block)
+        return block(x, indices, scores) if block else None
 
     def _decode_select(self, x):
         """One token: router logits, then the gate/up kernel replaying the
@@ -1716,21 +2387,24 @@ class Glm5NextMoE(nn.Module):
         if limit is None or shared.limit != limit:
             return None
         x2 = x.reshape(1, -1)
-        logits = dk.moe_router_logits(x2, gate.weight, gate.e_score_correction_bias)
+        logits = dk.moe_router_logits(
+            x2, dk.router_weights(gate), gate.e_score_correction_bias
+        )
         if logits is None:
             return None
-        if "gate_up_proj" in sw:
-            routed_gate, routed_up = sw.gate_up_proj, None
-        else:
-            routed_gate, routed_up = sw.gate_proj, sw.up_proj
+        routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
         fused = dk.moe_gate_up_swiglu(
             x2, None, limit, routed_gate, routed_up, shared.gate_proj, shared.up_proj,
             select=(*logits, gate.top_k, gate.routed_scaling_factor, gate.norm_topk_prob),
+            x_rot=x_rot,
         )
         if fused is None:
             return None
         act, routes, weights = fused
-        y = dk.moe_down_combine(act, routes, weights, sw.down_proj, shared.down_proj)
+        y = dk.moe_down_combine(
+            act, routes, weights, sw.down_proj, shared.down_proj,
+            act_rot=_routed_act(sw, act, gate.top_k),
+        )
         return None if y is None else y.reshape(x.shape)
 
     def _decode_experts(self, x, indices, scores):
@@ -1751,15 +2425,13 @@ class Glm5NextMoE(nn.Module):
             or x.shape[0] != 1
             or indices.shape[:2] != x.shape[:2]
             or not isinstance(sw, SwitchGLU)
-            or indices.size >= _sort_threshold(*_switch_projections(sw))
+            or (
+                # A row-exact verify routes every token like its decode step.
+                indices.size >= _sort_threshold(*_switch_projections(sw))
+                and not _row_exact_armed()
+            )
         ):
             return None
-        # Separate gate/up projections, or one fused [gate; up] gate_up_proj
-        # (MoE gate/up fusion); the kernels read either layout in place.
-        if "gate_up_proj" in sw:
-            routed_gate, routed_up = sw.gate_up_proj, None
-        else:
-            routed_gate, routed_up = sw.gate_proj, sw.up_proj
         limit = getattr(sw.activation, "limit", None)
         if limit is None or (shared is not None and shared.limit != limit):
             return None
@@ -1767,31 +2439,44 @@ class Glm5NextMoE(nn.Module):
         x2 = x.reshape(T, D)
         routes = indices.reshape(T, -1).astype(mx.uint32)
         weights = scores.reshape(T, -1)
+        top_k = routes.shape[1]
         dk = _decode_kernels
+        # Separate gate/up projections, or one fused [gate; up] gate_up_proj
+        # (MoE gate/up fusion); the kernels read either layout in place.
+        routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
         if shared is not None and T == 1:
             act = dk.moe_gate_up_swiglu(
                 x2, routes, limit, routed_gate, routed_up,
-                shared.gate_proj, shared.up_proj,
+                shared.gate_proj, shared.up_proj, x_rot=x_rot,
             )
             if act is None:
                 return None
-            y = dk.moe_down_combine(act, routes, weights, sw.down_proj, shared.down_proj)
+            y = dk.moe_down_combine(
+                act, routes, weights, sw.down_proj, shared.down_proj,
+                act_rot=_routed_act(sw, act, top_k),
+            )
         else:
             fused = None
-            if shared is not None:
+            # A shared projection on an armed verify route leaves the
+            # multi-row qmv_wide arithmetic, so the expert runs as the module.
+            if shared is not None and not any(
+                _takes_verify_route(p, T, x.dtype)
+                for p in (shared.gate_proj, shared.up_proj, shared.down_proj)
+            ):
                 # One dispatch also computes the shared expert's gate/up with
                 # the multi-row qmv_wide arithmetic its own T > 1 call uses.
                 fused = dk.moe_gate_up_swiglu(
                     x2, routes, limit, routed_gate, routed_up,
-                    shared.gate_proj, shared.up_proj, shared_wide=True,
+                    shared.gate_proj, shared.up_proj, shared_wide=True, x_rot=x_rot,
                 )
             if fused is not None:
                 act, shared_act = fused
+                act_rot = _routed_act(sw, act, top_k)
                 # The shared expert's down projection (qmv_wide rows) folds
                 # into the combine kernel when covered.
                 y = dk.moe_down_combine(
                     act, routes, weights, sw.down_proj, shared.down_proj,
-                    shared_act=shared_act,
+                    shared_act=shared_act, act_rot=act_rot,
                 )
                 if y is not None:
                     return y.reshape(x.shape)
@@ -1799,11 +2484,16 @@ class Glm5NextMoE(nn.Module):
                     shared.down_proj, shared_act.reshape(1, T, -1)
                 ).reshape(T, D)
             else:
-                act = dk.moe_gate_up_swiglu(x2, routes, limit, routed_gate, routed_up)
+                act = dk.moe_gate_up_swiglu(
+                    x2, routes, limit, routed_gate, routed_up, x_rot=x_rot
+                )
                 if act is None:
                     return None
+                act_rot = _routed_act(sw, act, top_k)
                 shared_y = None if shared is None else shared(x).reshape(T, D)
-            y = dk.moe_down_combine(act, routes, weights, sw.down_proj, shared_y=shared_y)
+            y = dk.moe_down_combine(
+                act, routes, weights, sw.down_proj, shared_y=shared_y, act_rot=act_rot
+            )
         return None if y is None else y.reshape(x.shape)
 
 
@@ -1832,7 +2522,10 @@ class Glm5NextDecoderLayer(nn.Module):
         self.ffn_hc = HyperConnection(config)
         self.compile_ffn = True
         self._ffn_c = None
+        self._ffn_rc = None
+        self._ffn_vc = None
         self._ffn_dc = None
+        self._ffn_eager_shapes = set()
 
     def __call__(
         self,
@@ -1841,11 +2534,6 @@ class Glm5NextDecoderLayer(nn.Module):
         cache: Optional[Any] = None,
         defer: bool = False,
     ) -> mx.array:
-        if _DECODE_FUSION:
-            # Settle (eagerly, once) how MLX's eager fp32 sigmoid evaluates;
-            # the fused router inside the compiled FFN block follows it and
-            # cannot probe while being traced.
-            _decode_kernels.eager_sigmoid_precise(mx.float32)
         # One-token decode can leave this layer's last HC expand to the next
         # layer's fused HC pre (``defer``: returns an _HCDeferred); an
         # _HCDeferred input is always accepted.
@@ -1864,15 +2552,40 @@ class Glm5NextDecoderLayer(nn.Module):
             xn, post, comb = fused
         r = self.self_attn(xn, mask, cache)
         x = _decode_hc_expand(r, residual, post, comb)
-        # Compile the FFN block only for single-stream decode (B=1, S=1) -- the shape it
-        # was validated on and where its win lives. Compiling the 288-expert MoE at a
-        # batched or prefill shape spikes memory (it can OOM alongside the resident
-        # weights), so those shapes take the eager path.
-        if self.compile_ffn and x.shape[0] == 1 and x.shape[1] == 1:
+        return self._ffn_half(x)
+
+    def _ffn_half(self, x: mx.array) -> mx.array:
+        # Blocks of B * L <= 8 tokens (decode, short verification and batch
+        # decode) share the decode compiler; prefill remains eager.
+        B, L = x.shape[:2]
+        if not self.compile_ffn or not 1 <= B * L <= _DECODE_BLOCK:
+            return self._ffn_block(x)
+        # The FFN half is token-wise, so batch rows run as one block on the
+        # fused kernels.
+        rows = x.reshape(1, B * L, *x.shape[2:])
+        # A trace keeps the verify routes it was traced with, so each mode
+        # compiles its own.
+        exact, armed = _row_exact_armed(), _verify_qmm_armed()
+        shape = (rows.shape, rows.dtype, exact, armed)
+        if B * L > 1 and shape not in self._ffn_eager_shapes:
+            # Prime bitwise kernel checks once per verification shape;
+            # they cannot evaluate their canaries inside a compiled trace.
+            self._ffn_eager_shapes.add(shape)
+            return self._ffn_block(rows).reshape(x.shape)
+        _decode_kernels.prepare_moe_views(self.mlp)
+        if exact:
+            if self._ffn_rc is None:
+                self._ffn_rc = mx.compile(self._ffn_block)
+            fn = self._ffn_rc
+        elif armed:
+            if self._ffn_vc is None:
+                self._ffn_vc = mx.compile(self._ffn_block)
+            fn = self._ffn_vc
+        else:
             if self._ffn_c is None:
-                self._ffn_c = compile_ffn_block(self, self._ffn_block)
-            return self._ffn_c(x)
-        return self._ffn_block(x)
+                self._ffn_c = mx.compile(self._ffn_block)
+            fn = self._ffn_c
+        return fn(rows).reshape(x.shape)
 
     def _ffn_block(self, x: mx.array) -> mx.array:
         # Stateless FFN half (no cache) -> compiles cleanly at a fixed decode shape.
@@ -1904,9 +2617,10 @@ class Glm5NextDecoderLayer(nn.Module):
             self.attn_hc, self.input_layernorm, x
         )
         r = self.self_attn(xn, mask, cache)
+        _decode_kernels.prepare_moe_views(self.mlp)
         if self.compile_ffn:
             if self._ffn_dc is None:
-                self._ffn_dc = compile_ffn_block(self, self._ffn_block_deferred)
+                self._ffn_dc = mx.compile(self._ffn_block_deferred)
             return _HCDeferred(*self._ffn_dc(r, h, post, comb, mm))
         return _HCDeferred(*self._ffn_block_deferred(r, h, post, comb, mm))
 
@@ -1968,10 +2682,14 @@ class Glm5NextModel(nn.Module):
             if prefill
             else None
         )
-        # One-token decode: start encoding the step every few layers while the
+        # Decode/verify: start encoding the step every few layers while the
         # rest of the graph is still being built (scheduling only, see
         # _DECODE_EVAL_EVERY).
-        eval_every = _DECODE_EVAL_EVERY if h.shape[1] == 1 else 0
+        eval_every = (
+            _DECODE_EVAL_EVERY
+            if h.shape[0] == 1 and h.shape[1] <= _DECODE_BLOCK
+            else 0
+        )
         n_layers = len(self.layers)
         # One token: each layer's last HC expand runs inside the next layer's
         # first HC pre (see _decode_hc_pre_deferred); the last one here.
@@ -1994,7 +2712,58 @@ class Glm5NextModel(nn.Module):
         return self.norm(h)
 
 
+def _dequantize_router_gates(weights, hidden_size):
+    """Restore affine router weights before strict loading into a plain gate."""
+    for scales_key in [k for k in weights if k.endswith(".mlp.gate.scales")]:
+        prefix = scales_key[: -len("scales")]
+        weight_key = prefix + "weight"
+        if weight_key not in weights:
+            continue
+        packed = weights[weight_key]
+        scales = weights[scales_key]
+        biases = weights.get(prefix + "biases")
+        if (
+            hidden_size <= 0
+            or packed.ndim != 2
+            or scales.ndim != 2
+            or packed.dtype != mx.uint32
+            or not mx.issubdtype(scales.dtype, mx.floating)
+            or scales.shape[0] != packed.shape[0]
+            or scales.shape[-1] == 0
+            or hidden_size % scales.shape[-1]
+            or (packed.shape[-1] * 32) % hidden_size
+            or (packed.shape[-1] * 32 // hidden_size) not in (2, 3, 4, 5, 6, 8)
+            or (hidden_size // scales.shape[-1]) not in (32, 64, 128)
+            or biases is None
+            or biases.shape != scales.shape
+        ):
+            raise ValueError(
+                f"{weight_key}: cannot infer quantization from shapes "
+                f"{tuple(packed.shape)} / {tuple(scales.shape)}"
+            )
+        # The router has no quantized module, so restore fp32 like stock gates.
+        weights[weight_key] = mx.dequantize(
+            packed,
+            scales,
+            biases,
+            group_size=hidden_size // scales.shape[-1],
+            bits=packed.shape[-1] * 32 // hidden_size,
+            mode="affine",
+        ).astype(mx.float32)
+        weights.pop(scales_key)
+        weights.pop(prefix + "biases", None)
+    return weights
+
+
 class LanguageModel(nn.Module):
+    @property
+    def _omlx_mtp_row_exact_verify(self) -> bool:
+        """MTP verify rows run with their one-token decode step's arithmetic, so
+        greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
+        Not on NAX: there a block's HC comb product and sparse attention run
+        other kernels than its decode steps, so the per-row cost buys nothing."""
+        return not nax_sparse_mla_available()
+
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         super().__init__()
         self.args = args
@@ -2028,6 +2797,7 @@ class LanguageModel(nn.Module):
 
     def sanitize(self, weights):
         weights = {k: v for k, v in weights.items() if "mtp." not in k}
+        weights = _dequantize_router_gates(weights, self.args.hidden_size)
         weights = DSV32Model.sanitize(self, weights)
 
         remapped = {}

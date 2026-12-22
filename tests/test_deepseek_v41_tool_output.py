@@ -23,7 +23,7 @@ CALL = (
 )
 
 
-def replay(text, split, prefilled=False):
+def replay(text, split, prefilled=False, finish_reason=None):
     chunks = [text[:split], text[split:]]
     tokenizer = Tokenizer(dict(enumerate(chunks)))
     factory = detect_output_parser("v41", tokenizer, {"model_type": "deepseek_v41"})
@@ -37,6 +37,7 @@ def replay(text, split, prefilled=False):
         result = session.process_token(i)
         output.append(result.stream_text)
         stopped.append(result.is_stop)
+    session.notify_finish_reason(finish_reason)
     final = session.finalize()
     output.append(final.stream_text)
     return "".join(output), stopped, final
@@ -69,7 +70,7 @@ def test_real_call_after_reasoning_at_any_split():
 )
 def test_incomplete_or_invalid_envelope_does_not_stop(text):
     for split in range(len(text) + 1):
-        visible, stops, final = replay(text, split)
+        visible, stops, final = replay(text, split, finish_reason="stop")
         assert visible == text, split
         assert not any(stops), split
         assert not final.tool_calls
@@ -81,6 +82,32 @@ def test_http_extraction_does_not_promote_reasoning_calls():
     assert result.cleaned_thinking == CALL
     assert not result.tool_calls
     assert not result.tool_calls_from_thinking
+
+
+PARTIAL = CALL.partition("</｜DSML｜ parameter>")[0]
+
+
+@pytest.mark.parametrize(
+    "text,errors",
+    [
+        ("Checking. " + PARTIAL, ("incomplete",)),
+        ("Checking. " + PARTIAL + Tokenizer.tool_call_end, ("malformed",)),
+        (
+            "Checking. " + PARTIAL + Tokenizer.tool_call_end + PARTIAL,
+            ("malformed", "incomplete"),
+        ),
+        ("Checking. " + CALL.replace('name="get"', 'name=""'), ("malformed",)),
+        (f"The tag `{Tokenizer.tool_call_start}` opens a call.", ()),
+    ],
+)
+def test_http_extraction_reports_rejected_dsml(text, errors):
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    result = extract_tool_calls_with_thinking(
+        "", text, Tokenizer({}), tools, finish_reason="length"
+    )
+    assert result.parse_errors == errors
+    assert result.cleaned_text == ("Checking." if errors else text)
+    assert not result.tool_calls
 
 
 def test_server_thinking_filter_preserves_literal_dsml():

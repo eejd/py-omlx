@@ -2,6 +2,7 @@
 """Tests for admin API key management (validation, setup, login, settings update)."""
 
 import asyncio
+import importlib.metadata
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,10 +23,12 @@ class TestListModelsSettings:
     def test_list_models_includes_all_model_settings_fields(self):
         """Ensure list_models response includes all ModelSettings fields."""
         mock_engine_pool = MagicMock()
+        mock_engine_pool.splash_target.return_value = (None, "")
         mock_engine_pool.get_status.return_value = {
             "models": [
                 {
                     "id": "test-model",
+                    "model_path": "/models/test-model",
                     "loaded": True,
                     "estimated_size": 1000,
                     "pinned": False,
@@ -190,6 +193,46 @@ class TestListModelsSettings:
         assert model["deepseek_v41_engram_resident_bytes"] == 1000
         assert model["deepseek_v41_engram_mmap_bytes"] == 400
 
+    def test_list_models_offers_skip_vision_encoder_for_supported_models_with_vision(
+        self,
+    ):
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [
+                {
+                    "id": model_id,
+                    "model_path": f"/models/{model_id}",
+                    "config_model_type": config_model_type,
+                    "estimated_size": 1000,
+                    "text_only_size": text_only_size,
+                }
+                for model_id, config_model_type, text_only_size in (
+                    ("ml5", "mistral_large5", 700),
+                    ("glimmer", "muse_glimmer", 700),
+                    ("glimmer-text", "muse_glimmer", 0),
+                    ("ml5-text", "mistral_large5", 0),
+                    ("qwen-vl", "qwen2_vl", 700),
+                )
+            ]
+        }
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {}
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(admin_routes, "_get_server_state", return_value=None),
+        ):
+            result = asyncio.run(admin_routes.list_models(is_admin=True))
+
+        models = {m["id"]: m for m in result["models"]}
+        for model_id in ("ml5", "glimmer"):
+            assert models[model_id]["skip_vision_encoder_supported"] is True
+            assert models[model_id]["vision_encoder_bytes"] == 300
+        for model_id in ("ml5-text", "glimmer-text", "qwen-vl"):
+            assert models[model_id]["skip_vision_encoder_supported"] is False
+            assert models[model_id]["vision_encoder_bytes"] == 0
+
     def test_list_models_adds_display_name_without_changing_id(self, tmp_path):
         """Ensure nested model paths only affect UI display names."""
         model_root = tmp_path / "models"
@@ -198,6 +241,7 @@ class TestListModelsSettings:
         model_id = "Qwen3.6-27B-MLX-oQ5-FP16"
 
         mock_engine_pool = MagicMock()
+        mock_engine_pool.splash_target.return_value = (None, "")
         mock_engine_pool.get_status.return_value = {
             "models": [
                 {
@@ -221,6 +265,9 @@ class TestListModelsSettings:
         mock_global_settings = SimpleNamespace(
             base_path=tmp_path,
             model=SimpleNamespace(get_model_dirs=lambda base_path: [model_root]),
+            integrations=SimpleNamespace(
+                splash_path=None, transformers_engine_enabled=False
+            ),
         )
 
         with (
@@ -449,7 +496,9 @@ class TestLoginRejectsSubKey:
         try:
             request = admin_routes.LoginRequest(api_key="sub-key-1")
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(admin_routes.login(request, MagicMock()))
+                asyncio.run(
+                    admin_routes.login(request, MagicMock(), _loopback_http_request())
+                )
             assert exc_info.value.status_code == 401
         finally:
             _restore_getter(original)
@@ -466,7 +515,9 @@ class TestLoginRejectsSubKey:
         original = _patch_getter(mock_settings)
         try:
             request = admin_routes.LoginRequest(api_key="main-key")
-            result = asyncio.run(admin_routes.login(request, mock_response))
+            result = asyncio.run(
+                admin_routes.login(request, mock_response, _loopback_http_request())
+            )
             assert result["success"] is True
         finally:
             _restore_getter(original)
@@ -625,7 +676,11 @@ def _mock_global_settings(api_key=None):
 
 def _loopback_http_request():
     """Create the request state accepted by the loopback-only setup endpoint."""
-    return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    return SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+        headers={},
+    )
 
 
 def _patch_getter(mock_settings):
@@ -835,7 +890,9 @@ class TestLoginEndpoint:
         try:
             request = admin_routes.LoginRequest(api_key="anykey")
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(admin_routes.login(request, MagicMock()))
+                asyncio.run(
+                    admin_routes.login(request, MagicMock(), _loopback_http_request())
+                )
             assert exc_info.value.status_code == 400
             assert "No API key configured" in exc_info.value.detail
         finally:
@@ -850,7 +907,9 @@ class TestLoginEndpoint:
         try:
             request = admin_routes.LoginRequest(api_key="wrong-key")
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(admin_routes.login(request, MagicMock()))
+                asyncio.run(
+                    admin_routes.login(request, MagicMock(), _loopback_http_request())
+                )
             assert exc_info.value.status_code == 401
         finally:
             _restore_getter(original)
@@ -862,7 +921,9 @@ class TestLoginEndpoint:
         original = _patch_getter(mock_settings)
         try:
             request = admin_routes.LoginRequest(api_key="correct-key")
-            result = asyncio.run(admin_routes.login(request, mock_response))
+            result = asyncio.run(
+                admin_routes.login(request, mock_response, _loopback_http_request())
+            )
             assert result["success"] is True
             mock_response.set_cookie.assert_called_once()
         finally:
@@ -872,8 +933,7 @@ class TestLoginEndpoint:
 class TestStatsSecurity:
     """Tests for /admin/api/stats response hardening."""
 
-    def test_stats_response_includes_api_key_for_admin(self):
-        """The stats payload includes api_key for admin CLI snippet generation."""
+    def test_stats_response_reports_api_key_set_without_secret(self):
         mock_settings = MagicMock()
         mock_settings.server.host = "127.0.0.1"
         mock_settings.server.port = 9981
@@ -898,8 +958,15 @@ class TestStatsSecurity:
         ):
             result = asyncio.run(admin_routes.get_server_stats(is_admin=True))
 
-        # api_key is included for admin-only CLI snippet generation in the dashboard
-        assert result["api_key"] == "super-secret-key"
+        assert result["api_key_set"] is True
+        assert "api_key" not in result
+
+    def test_reveal_api_key_returns_stored_secret(self):
+        mock_settings = MagicMock()
+        mock_settings.auth.api_key = "super-secret-key"
+        with patch.object(admin_routes, "_get_global_settings", return_value=mock_settings):
+            result = asyncio.run(admin_routes.reveal_api_key(is_admin=True))
+        assert result == {"api_key": "super-secret-key"}
 
     def test_activity_response_does_not_build_runtime_cache_observability(self):
         active_models = {"models": [{"id": "model-a"}]}
@@ -1003,13 +1070,28 @@ class TestStatsSecurity:
         call_args = mock_metrics.get_snapshot.call_args
         assert call_args.kwargs["model_id"] == ""
 
+    def test_engine_info_reads_package_metadata_once(self):
+        admin_routes._get_engine_info.cache_clear()
+        try:
+            with patch(
+                "importlib.metadata.distribution",
+                side_effect=importlib.metadata.PackageNotFoundError,
+            ) as distribution:
+                admin_routes._get_engine_info()
+                admin_routes._get_engine_info()
+        finally:
+            admin_routes._get_engine_info.cache_clear()
+
+        assert distribution.call_count == 5
+
 
 class TestRuntimeCacheObservability:
     """Tests for runtime cache observability robustness."""
 
     def test_runtime_cache_uses_model_scoped_ssd_stats(self):
-        """Per-model rows should not repeat the shared SSD cache total."""
+        """Rows stay model-scoped; the header counts each shared file once."""
         cache_dir = Path("/tmp/omlx-cache")
+        unloaded_block = {cache_dir / "f" / "unloaded.safetensors": 100_000}
 
         mock_settings = MagicMock()
         mock_settings.base_path = Path("/tmp/omlx-base")
@@ -1033,6 +1115,10 @@ class TestRuntimeCacheObservability:
             "hot_cache_size_bytes": 0,
             "hot_cache_entries": 0,
         }
+        manager_a.get_tracked_files.return_value = {
+            cache_dir / "a" / "a.safetensors": 4096,
+            **unloaded_block,
+        }
         scheduler_a = MagicMock()
         scheduler_a.config.model_name = "/models/model-a"
         scheduler_a.paged_ssd_cache_manager = manager_a
@@ -1049,6 +1135,10 @@ class TestRuntimeCacheObservability:
             "hot_cache_max_bytes": 0,
             "hot_cache_size_bytes": 0,
             "hot_cache_entries": 0,
+        }
+        manager_b.get_tracked_files.return_value = {
+            cache_dir / "b" / "b.safetensors": 8192,
+            **unloaded_block,
         }
         scheduler_b = MagicMock()
         scheduler_b.config.model_name = "/models/model-b"
@@ -1090,8 +1180,8 @@ class TestRuntimeCacheObservability:
             payload = admin_routes._build_runtime_cache_observability(mock_settings)
 
         mock_settings.cache.get_ssd_cache_max_size_bytes.assert_not_called()
-        assert payload["total_num_files"] == 10
-        assert payload["total_size_bytes"] == 12288
+        assert payload["total_num_files"] == 3
+        assert payload["total_size_bytes"] == 4096 + 8192 + 100_000
         assert payload["effective_block_sizes"] == [1024, 2048]
         rows = {row["id"]: row for row in payload["models"]}
         assert rows["model-a"]["block_size"] == 1024
@@ -1191,6 +1281,7 @@ class TestRuntimeCacheObservability:
         bad_scheduler = MagicMock()
         bad_scheduler.get_ssd_cache_stats.side_effect = RuntimeError("boom")
         good_scheduler = MagicMock()
+        good_scheduler.paged_ssd_cache_manager = None
         good_scheduler.get_ssd_cache_stats.return_value = {
             "block_size": 1024,
             "indexed_blocks": 12,
@@ -1373,6 +1464,7 @@ async def test_offline_ssd_sidecar_usage_and_clear(tmp_path, monkeypatch, includ
         cache=SimpleNamespace(
             ssd_cache_max_size="1GB",
             get_ssd_cache_dir=lambda _: cache_dir,
+            is_ssd_cache_dir_unavailable=lambda: False,
             get_ssd_cache_max_size_bytes=lambda _: 10**9,
         ),
     )

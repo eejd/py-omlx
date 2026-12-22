@@ -84,7 +84,9 @@ final class DTOFixtureTests: XCTestCase {
             textOnly: false,
             dtype: "bfloat16",
             preserveMtp: false,
+            preserveNgramTable: true,
             enhanced: true,
+            hadamard: false,
             imatrixCachePath: "/Users/test/cache/imatrix.npz",
             imatrixReuseCache: true,
             imatrixStrict: true
@@ -93,10 +95,27 @@ final class DTOFixtureTests: XCTestCase {
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
 
+        XCTAssertEqual(body?["preserve_ngram_table"] as? Bool, true)
         XCTAssertEqual(body?["enhanced"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_cache_path"] as? String, "/Users/test/cache/imatrix.npz")
         XCTAssertEqual(body?["imatrix_reuse_cache"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_strict"] as? Bool, true)
+    }
+
+    func testOQModelInfoDecodesBundledDspark() throws {
+        let json = """
+        {"path": "/Users/test/models/Inkling-2-Mini", "name": "Inkling-2-Mini",
+         "size": 20161820584, "size_formatted": "18.8 GB",
+         "model_type": "inkling2_loop", "is_quantized": false, "is_vlm": true,
+         "has_mtp_heads": false, "has_bundled_dspark": true, "oqh_supported": true}
+        """
+        let info = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.hasBundledDspark, true)
+        XCTAssertFalse(info.hasMtpHeads)
+
+        let legacy = json.replacingOccurrences(of: ", \"has_bundled_dspark\": true", with: "")
+        let old = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(legacy.utf8))
+        XCTAssertNil(old.hasBundledDspark)
     }
 
     // MARK: - Stats
@@ -110,8 +129,8 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(stats.port)
         XCTAssertNotNil(stats.cliPrefix,
                         "Stats must carry cli_prefix so Integrations can render `omlx launch …` commands.")
-        XCTAssertNotNil(stats.apiKey,
-                        "Stats must surface api_key (empty string allowed) so the Welcome-skip path can recover it.")
+        XCTAssertNotNil(stats.apiKeySet,
+                        "Stats must surface api_key_set so Integrations can mask the Claude env recipe.")
 
         // active_models is the structure Status renders; nested fields can
         // be nil but the wrapper must always decode.
@@ -143,6 +162,20 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(settings.integrations,  "integrations block missing")
         XCTAssertEqual(settings.scheduler?.embeddingBatchSize, 32)
         XCTAssertEqual(settings.huggingface?.hfCacheEnabled, true)
+        XCTAssertEqual(settings.huggingface?.tokenSet, true)
+        XCTAssertEqual(settings.integrations?.markitdownEnabled, true)
+        XCTAssertEqual(settings.integrations?.markitdownExposeModel, false)
+        XCTAssertEqual(settings.integrations?.markitdownMaxFileSizeMb, 25)
+        XCTAssertEqual(settings.integrations?.markitdownMaxFilesPerRequest, 5)
+        XCTAssertEqual(settings.integrations?.markitdownPdfProcessingEngine, "markitdown")
+        XCTAssertEqual(settings.integrations?.webSearchProvider, "ddgs")
+        XCTAssertEqual(settings.integrations?.webSearchBraveApiKey, "")
+        XCTAssertEqual(settings.integrations?.webSearchSearxngUrl, "")
+        XCTAssertEqual(settings.integrations?.webSearchDdgsBackends, "")
+        XCTAssertEqual(settings.integrations?.webSearchMaxResults, 3)
+        XCTAssertEqual(settings.integrations?.webSearchContentMode, "snippet")
+        XCTAssertEqual(settings.integrations?.webSearchContentTruncate, true)
+        XCTAssertEqual(settings.integrations?.webSearchContentMaxChars, 20000)
     }
 
     // MARK: - Models list
@@ -188,12 +221,13 @@ final class DTOFixtureTests: XCTestCase {
         let json = """
         {"task_id": "t1", "repo_id": "mlx-community/model", "status": "downloading",
          "progress": 45.5, "total_size": 1073741824, "downloaded_size": 536870912,
-         "speed_bps": 45298483.2, "error": "", "created_at": 1.0, "started_at": 1.0,
-         "completed_at": 0.0, "retry_count": 0}
+         "speed_bps": 45298483.2, "eta_seconds": 9000, "error": "", "created_at": 1.0,
+         "started_at": 1.0, "completed_at": 0.0, "retry_count": 0}
         """
         let task = try Self.makeDecoder().decode(HFTaskDTO.self, from: Data(json.utf8))
         XCTAssertEqual(task.speedBps, 45298483.2)
         XCTAssertEqual(task.speedText, "43.2 MB/s")
+        XCTAssertEqual(task.etaText, "2h 30m")
     }
 
     func testHFTaskWithoutSpeedKeepsOldServerCompatible() throws {
@@ -208,6 +242,7 @@ final class DTOFixtureTests: XCTestCase {
         let task = try Self.makeDecoder().decode(HFTaskDTO.self, from: Data(json.utf8))
         XCTAssertNil(task.speedBps)
         XCTAssertNil(task.speedText)
+        XCTAssertNil(task.etaText)
     }
 
     func testHFTaskZeroSpeedReadsExplicitZero() throws {
@@ -215,17 +250,19 @@ final class DTOFixtureTests: XCTestCase {
         let stopped = HFTaskDTO(
             taskId: "t1", repoId: "mlx-community/model", status: "downloading",
             progress: 45.5, totalSize: 100, downloadedSize: 50,
-            speedBps: 0, error: "", createdAt: 1.0, startedAt: 1.0,
-            completedAt: 0.0, retryCount: 0
+            speedBps: 0, etaSeconds: nil, error: "", createdAt: 1.0, startedAt: 1.0,
+            completedAt: 0.0, retryCount: 0, files: nil, ggufFiles: nil
         )
         XCTAssertEqual(stopped.speedText, "0 B/s")
+        XCTAssertNil(stopped.etaText)
 
         let active = HFTaskDTO(
             taskId: "t2", repoId: "mlx-community/model", status: "downloading",
             progress: 45.5, totalSize: 100, downloadedSize: 50,
-            speedBps: 512, error: "", createdAt: 1.0, startedAt: 1.0,
-            completedAt: 0.0, retryCount: 0
+            speedBps: 512, etaSeconds: 125, error: "", createdAt: 1.0, startedAt: 1.0,
+            completedAt: 0.0, retryCount: 0, files: nil, ggufFiles: nil
         )
         XCTAssertEqual(active.speedText, "512 B/s")
+        XCTAssertEqual(active.etaText, "2m 5s")
     }
 }

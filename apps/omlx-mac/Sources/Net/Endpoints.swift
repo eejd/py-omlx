@@ -30,7 +30,24 @@ enum AdminAPI {
     static func modelSettingsReset(_ id: String) -> String { "\(modelSettings(id))/reset" }
     static func modelSettingsOptimal(_ id: String) -> String { "\(modelSettings(id))/optimal" }
     static func modelSettingsRecipe(_ id: String) -> String { "\(modelSettings(id))/recipe" }
+    static func importMtplx(_ id: String) -> String { "\(models)/\(id)/import-mtplx" }
+    // Prefill Accelerator (needs the server's cluster setting on).
+    static let prefillHelper = "\(prefix)/prefill-helper"
+    static let prefillHelperCandidates = "\(prefillHelper)/candidates"
+    static func prefillHelperStatus(_ id: String) -> String { "\(prefillHelper)/models/\(id)" }
+    static func prefillHelperAction(_ id: String, _ action: String) -> String {
+        "\(prefillHelper)/models/\(id)/\(action)"
+    }
+    static let prefillLending = "\(prefillHelper)/lending"
+    static let prefillLendingStop = "\(prefillHelper)/lending/stop"
+    static func modelGenerationConfig(_ id: String) -> String { "\(models)/\(id)/generation_config" }
+    static func modelLoRAAdapters(_ id: String) -> String { "\(models)/\(id)/lora-adapters" }
     static let reloadModels    = "\(prefix)/reload"
+    static let transformersRuntime = "\(prefix)/transformers-runtime"
+    static let transformersRuntimeDownload = "\(transformersRuntime)/download"
+    static let latestTransformers = "\(transformersRuntime)/latest"
+    static let latestTransformersOnPyPI = "\(latestTransformers)/pypi"
+    static let latestTransformersDownload = "\(latestTransformers)/download"
 
     static func modelProfiles(_ id: String) -> String { "\(models)/\(id)/profiles" }
     static func modelProfile(_ id: String, _ name: String) -> String {
@@ -52,6 +69,8 @@ enum AdminAPI {
     static let presetsRefresh  = "\(prefix)/presets/refresh"
 
     static let hfTasks         = "\(prefix)/hf/tasks"
+    static let hfModels        = "\(prefix)/hf/models"
+    static let hfUpdates       = "\(prefix)/hf/updates"
     static let hfDownload      = "\(prefix)/hf/download"
     static func hfCancel(_ taskId: String) -> String { "\(prefix)/hf/cancel/\(taskId)" }
     static func hfRetry(_ taskId: String) -> String  { "\(prefix)/hf/retry/\(taskId)" }
@@ -75,6 +94,7 @@ enum AdminAPI {
 
     // PR 9
     static let setupApiKey     = "\(prefix)/setup-api-key"
+    static let revealApiKey    = "\(prefix)/auth/api-key"
     static let subKeys         = "\(prefix)/sub-keys"
 
     // PR 12 — oQ Quantization
@@ -82,6 +102,7 @@ enum AdminAPI {
     static let oqEstimate      = "\(prefix)/oq/estimate"
     static let oqStart         = "\(prefix)/oq/start"
     static let oqTasks         = "\(prefix)/oq/tasks"
+    static let oqSearchHelpers = "\(prefix)/oq/search-helpers"
     static func oqCancel(_ taskId: String) -> String { "\(prefix)/oq/cancel/\(taskId)" }
     static func oqTask(_ taskId: String) -> String   { "\(prefix)/oq/task/\(taskId)" }
 
@@ -96,6 +117,8 @@ enum AdminAPI {
     // PR 13 — Throughput bench
     static let deviceInfo      = "\(prefix)/device-info"
     static let benchStart      = "\(prefix)/bench/start"
+    static let benchActive     = "\(prefix)/bench/active"
+    static func benchQueueRemove(_ queueId: String) -> String { "\(prefix)/bench/queue/\(queueId)" }
     static func benchResults(_ benchId: String) -> String { "\(prefix)/bench/\(benchId)/results" }
     static func benchCancel(_ benchId: String) -> String  { "\(prefix)/bench/\(benchId)/cancel" }
     static let aneTuneStart = "\(prefix)/bench/ane-tune/start"

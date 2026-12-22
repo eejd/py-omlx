@@ -17,9 +17,11 @@ import concurrent.futures
 import gc
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import (
@@ -36,9 +38,11 @@ from typing import (
 
 import mlx.core as mx
 
+from .custom_kernels.quant_matmul.fast import share_command_queue
 from .exceptions import (
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
+    RequestAbortedError,
     describe_ceiling_binding,
 )
 from .model_registry import get_registry
@@ -49,11 +53,22 @@ from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     exit_if_gpu_submissions_ignored,
     fatal_exit,
+    is_command_buffer_error,
 )
 from .utils.hardware import format_bytes
 from .utils.metal_sync import clear_thread_streams
 
 logger = logging.getLogger(__name__)
+
+# mlx: the first head dim 72 or 80 attention call fixes its padding for the process
+mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
+
+# Text that shows a client nothing: whitespace and whole tags such as <think>
+# or <|channel|>. Decided on shape, so no model's tag names live here.
+_BLANK_TEXT = re.compile(r"(?:\s|<[^<>\s]*>)*")
+# Most tokens a request may spend before its first visible text while each
+# chunk still ends the decode burst.
+_FIRST_TEXT_MAX_TOKENS = 16
 
 
 class _EngineTeardown:
@@ -185,16 +200,77 @@ def _raise_request_output_error(output: RequestOutput) -> None:
             ),
             limit_bytes=int(limit_bytes) if limit_bytes is not None else None,
         )
+    if output.error_code in ("model_unloading", "admin_abort"):
+        raise RequestAbortedError(output.error, request_id=output.request_id)
     raise RuntimeError(output.error)
 
 
+class _StepBurstError(Exception):
+    def __init__(self, outputs: list) -> None:
+        self.outputs = outputs
+
+
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
+_warned_own_queues = False
+
+
+def _note_engine_on_own_queue(engine: "EngineCore") -> None:
+    """Warn once when two live engines submit on separate Metal queues."""
+    global _warned_own_queues
+    _engines_on_own_queues.add(engine)
+    live = sum(1 for e in _engines_on_own_queues if not e._closed)
+    if _warned_own_queues or live < 2:
+        return
+    _warned_own_queues = True
+    logger.warning(
+        "Loaded models submit GPU work on separate Metal command queues "
+        "because the native quant_matmul extension is missing or predates "
+        "share_command_queue. Running several models at once can then hang "
+        "the GPU (#4224). Rebuild the native kernels with `make kernels`."
+    )
+
+
+def _teardown_sync_and_clear_cache(stream: Any = None) -> None:
+    """Drain and clear the Metal pool past errors a GPU reset left behind.
+
+    MLX raises an encoder's stored command-buffer error once and then clears
+    it, so the given stream and the thread's default stream need at most one
+    retry each.
+    """
+    for attempt in range(3):
+        try:
+            _sync_and_clear_cache(stream)
+            return
+        except RuntimeError as exc:
+            if attempt == 2 or not is_command_buffer_error(exc):
+                raise
+            logger.warning("Dropping a pending Metal error during teardown: %s", exc)
+
+
+def _drop_pending_gpu_errors(stream: Any) -> None:
+    """Raise and log errors a GPU reset left on this thread's streams.
+
+    Later teardown syncs then run to completion. No buffer lock is taken, so
+    this does not wait on an in-flight store worker.
+    """
+    for sync in (lambda: mx.synchronize(stream), mx.synchronize):
+        try:
+            sync()
+        except RuntimeError as exc:
+            exit_if_gpu_submissions_ignored(exc)
+            if "no Stream" in str(exc):
+                continue
+            if not is_command_buffer_error(exc):
+                raise
+            logger.warning("Dropping a pending Metal error during teardown: %s", exc)
 
 
 def _final_engine_thread_reclaim(stream: Any) -> None:
     """Drop Python cycles and reclaim MLX buffers on the engine worker thread."""
     gc.collect()
-    _sync_and_clear_cache(stream)
+    _teardown_sync_and_clear_cache(stream)
     gc.collect()
     clear_thread_streams()
 
@@ -202,7 +278,7 @@ def _final_engine_thread_reclaim(stream: Any) -> None:
 def _final_global_mlx_thread_reclaim() -> None:
     """Reclaim MLX state before the process-wide worker thread exits."""
     gc.collect()
-    _sync_and_clear_cache()
+    _teardown_sync_and_clear_cache()
     gc.collect()
     clear_thread_streams()
 
@@ -222,6 +298,20 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
             thread_name_prefix="mlx-global",
         )
     return _global_mlx_executor
+
+
+def get_torch_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Get or create the process-wide PyTorch executor (lazy singleton).
+
+    Every Transformers engine runs its PyTorch work on this one thread.
+    """
+    global _global_torch_executor
+    if _global_torch_executor is None:
+        _global_torch_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="torch-mps",
+        )
+    return _global_torch_executor
 
 
 def shutdown_mlx_executor() -> None:
@@ -276,8 +366,8 @@ class EngineConfig:
     # case) there is no concurrent request to stay responsive to, so we burst
     # aggressively (decode_burst_budget_single_s). Once concurrent, we use the
     # tight decode_burst_budget_s to keep admission/abort latency low.
-    # A request's first generated chunk always ends the burst so buffering
-    # later decode steps does not add to its time to first token.
+    # A request's chunks up to its first visible text each end the burst, so
+    # buffering later decode steps does not add to its time to first token.
     # max_steps is a safety cap (bounds the host-side output list), NOT a
     # memory knob. Set both budgets <= 0, or max_steps <= 1, to disable.
     decode_burst_max_steps: int = field(
@@ -385,6 +475,14 @@ class EngineCore:
         model = None
         tokenizer = None
 
+        # Engine streams submit to one Metal command queue. Busy engines on
+        # separate queues can trip a GPU firmware lockup (#4224).
+        queue = self._mlx_executor.submit(
+            share_command_queue, self._mlx_stream
+        ).result()
+        if queue is None:
+            _note_engine_on_own_queue(self)
+
         logger.debug(f"Engine {self._engine_id} initialized")
 
     async def start(self) -> None:
@@ -432,6 +530,32 @@ class EngineCore:
         else:
             loop.call_soon_threadsafe(event.set)
 
+    @staticmethod
+    def _awaits_first_text(item: RequestOutput, running: Any) -> bool:
+        """Whether this chunk must reach the client before decode continues.
+
+        True for a request's first generated chunk, and for each chunk after
+        it until one carries visible text. A reasoning model opens with a
+        think/channel tag that renders nothing, so ending the burst on token 0
+        alone left its first visible text behind a whole burst budget. Capped
+        so a stream of tags or whitespace cannot disable bursting.
+        """
+        if not item.new_token_ids:
+            return False
+        request = running.get(item.request_id) if running else None
+        if request is None:
+            # Cumulative == new tokens marks the first chunk, multi-token
+            # steps included, without per-request state.
+            return item.completion_tokens == len(item.new_token_ids)
+        if request.first_text_released:
+            return False
+        if (
+            not _BLANK_TEXT.fullmatch(item.new_text)
+            or item.completion_tokens >= _FIRST_TEXT_MAX_TOKENS
+        ):
+            request.first_text_released = True
+        return True
+
     def _step_burst(self) -> list:
         """Run scheduler.step() several times in one executor hand-off.
 
@@ -444,13 +568,15 @@ class EngineCore:
         scheduler.step() services aborts/admission/finish every step, so
         correctness is unchanged; the only cost is event-loop responsiveness,
         bounded by decode_burst_budget_s. Stops early when no work remains, a
-        request produces its first chunk, a prefill eviction needs the (async)
-        callback, or the budget elapses —
-        the budget also ends the burst when a slow prefill-chunk step lands.
+        request has not yet produced visible text, a request finishes while a
+        chunked prefill is in flight, a prefill eviction needs the (async)
+        callback, or the budget elapses — the budget also ends the burst when
+        a slow prefill-chunk step lands, including the first one.
 
         Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
         """
         max_steps = self.config.decode_burst_max_steps
+        started = time.monotonic()
         outputs = [self.scheduler.step()]
         if max_steps <= 1:
             return outputs
@@ -465,16 +591,24 @@ class EngineCore:
         )
         if budget <= 0:
             return outputs
-        deadline = time.monotonic() + budget
+        now = time.monotonic()
+        if now - started >= budget and getattr(outputs[0], "ran_prefill_chunk", False):
+            # A chunk that spent the whole budget hands control back, so queued
+            # admissions and aborts do not wait for a second chunk (#5148).
+            return outputs
+        deadline = now + budget
         while len(outputs) < max_steps:
             last = outputs[-1]
-            # Also release the first chunk of a request admitted mid-burst.
-            # Comparing cumulative and new tokens covers multi-token steps
-            # without per-request tracking. Later chunks retain normal bursts.
-            if any(
-                item.new_token_ids
-                and item.completion_tokens == len(item.new_token_ids)
-                for item in last.outputs
+            # Release a request's opening chunks one step at a time, including
+            # a request admitted mid-burst. Later chunks retain normal bursts.
+            # No short-circuit: every item must update its request.
+            if any([self._awaits_first_text(item, running) for item in last.outputs]):
+                break
+            # A finished request's last output (finish reason, usage) would
+            # otherwise wait for the rest of the burst, which can be a whole
+            # prefill chunk while a prefill is in flight.
+            if last.finished_request_ids and getattr(
+                self.scheduler, "prefilling", None
             ):
                 break
             if (
@@ -484,14 +618,17 @@ class EngineCore:
                 or time.monotonic() >= deadline
             ):
                 break
-            outputs.append(self.scheduler.step())
+            try:
+                outputs.append(self.scheduler.step())
+            except Exception as e:
+                raise _StepBurstError(outputs) from e
         return outputs
 
     async def _engine_loop(self) -> None:
         """Main engine loop - runs scheduler steps on the MLX executor.
 
-        All scheduler steps run on _mlx_executor (single-worker thread) to
-        guarantee that MLX GPU operations are never concurrent.  VLM vision
+        All scheduler steps run on _mlx_executor (single-worker thread), so
+        this engine's MLX GPU operations are never concurrent.  VLM vision
         encoding also runs on the same executor, so inline scheduler.step()
         on the event loop would race with vision mx.eval() and segfault.
         """
@@ -510,9 +647,13 @@ class EngineCore:
                     self._reap_orphaned_collectors(now)
 
                 if self.scheduler.has_requests():
-                    step_outputs = await loop.run_in_executor(
-                        self._mlx_executor, self._step_burst
-                    )
+                    burst_error = None
+                    try:
+                        step_outputs = await loop.run_in_executor(
+                            self._mlx_executor, self._step_burst
+                        )
+                    except _StepBurstError as e:
+                        step_outputs, burst_error = e.outputs, e.__cause__
                     self._steps_executed += len(step_outputs)
 
                     # Distribute every step's outputs to collectors (one or
@@ -560,12 +701,24 @@ class EngineCore:
                                 # behind by a disconnected client are swept by
                                 # _reap_orphaned_collectors() via _finished_at.
 
+                    if burst_error is not None:
+                        raise burst_error
+
                     if distributed:
                         # Always yield to prevent event loop starvation.
                         # Without this, orphaned requests (client disconnected but
                         # request still in scheduler) block the entire event loop,
                         # making the server unresponsive to all HTTP requests.
                         await asyncio.sleep(0)
+
+                    if any(
+                        getattr(output, "ran_prefill_chunk", False)
+                        for output in step_outputs
+                    ):
+                        # Work queued behind the chunk (VLM prompt prep) wakes
+                        # its caller before this barrier returns, so the
+                        # caller's add_request gets in before the next chunk.
+                        await loop.run_in_executor(self._mlx_executor, lambda: None)
 
                     if eviction_request is not None:
                         callback = self.config.prefill_eviction_callback
@@ -623,6 +776,7 @@ class EngineCore:
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                burst_error = None
                 exit_if_gpu_submissions_ignored(e)
                 import traceback
 
@@ -631,10 +785,11 @@ class EngineCore:
                 # infinite loop (has_requests() must go False; a pending
                 # idle reclaim may hold it True for one extra step, which
                 # drains and clears it).
+                pending_ids = self._output_collectors.keys() - self._finished_at.keys()
                 failed_ids = await loop.run_in_executor(
                     self._mlx_executor, self.scheduler.fail_all_requests
                 )
-                for rid in failed_ids:
+                for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:
                         collector.put(
@@ -666,11 +821,14 @@ class EngineCore:
         specprefill_system_end: Optional[int] = None,
         generation_prompt_text: Optional[str] = None,
         generation_prompt_persists: bool = False,
+        system_prefix_ids: Optional[List[int]] = None,
         skip_cache_store: bool = False,
         preserve_reasoning: bool = False,
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
+        bypass_prefix_cache: bool = False,
+        adapter: str | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -702,6 +860,7 @@ class EngineCore:
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
+            adapter=adapter,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,
@@ -710,6 +869,7 @@ class EngineCore:
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=skip_cache_store,
+            bypass_prefix_cache=bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
@@ -720,8 +880,7 @@ class EngineCore:
         if specprefill is not None:
             request._specprefill_enabled = specprefill
         elif self.scheduler._specprefill_draft_model is not None:
-            # Draft model is loaded → enable by default
-            request._specprefill_enabled = True
+            request._specprefill_enabled = self.scheduler._specprefill_default_enabled
         if specprefill_keep_pct is not None:
             request._specprefill_keep_pct = specprefill_keep_pct
         if specprefill_threshold is not None:
@@ -731,6 +890,8 @@ class EngineCore:
         if generation_prompt_text:
             request.generation_prompt_text = generation_prompt_text
             request.generation_prompt_persists = bool(generation_prompt_persists)
+        if system_prefix_ids:
+            request.system_prefix_ids = system_prefix_ids
 
         # Setup output collector with stream_interval from config
         self._output_collectors[request_id] = RequestOutputCollector(aggregate=True)
@@ -778,7 +939,13 @@ class EngineCore:
 
         return request_id
 
-    async def abort_request(self, request_id: str) -> bool:
+    async def abort_request(
+        self,
+        request_id: str,
+        *,
+        reason: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
         """Abort a request.
 
         Uses deferred abort pattern: scheduler.abort_request() just enqueues
@@ -799,21 +966,32 @@ class EngineCore:
             )
             return False
 
-        result = scheduler.abort_request(request_id)
+        # A client cancel or an admin stop keeps the computed prefix for a resend.
+        result = scheduler.abort_request(request_id, keep_cache=True)
 
         # Signal consumer with abort error so any waiting
         # stream_outputs() / generate() can exit gracefully.
         # Matches abort_all_requests() pattern.
         collector = self._output_collectors.get(request_id)
         if collector is not None:
-            collector.put(
-                RequestOutput(
+            if reason is None:
+                output = RequestOutput(
                     request_id=request_id,
                     finished=True,
                     finish_reason="abort",
                     error="Request aborted",
                 )
-            )
+            else:
+                # The client still listens; tell it why, as abort_all_requests does.
+                output = RequestOutput(
+                    request_id=request_id,
+                    finished=True,
+                    finish_reason="error",
+                    new_text=f"\n\n[Error: {reason}]",
+                    error=reason,
+                    error_code=error_code,
+                )
+            collector.put(output)
         self._mark_request_finished(request_id)
         self._wake_engine_loop()
 
@@ -843,15 +1021,19 @@ class EngineCore:
         # aborts as fresh progress, hiding a stuck scheduler from the
         # enforcer's escalation logic.
         pending_aborts: set[str] = set()
+        requests: dict[str, Request] = {}
         sched_for_filter = self.scheduler
         if sched_for_filter is not None:
             pending_aborts = set(
                 getattr(sched_for_filter, "_pending_abort_ids", None) or ()
             )
+            requests = sched_for_filter.requests
         request_ids = [
             rid
             for rid in self._output_collectors
-            if rid not in self._finished_at and rid not in pending_aborts
+            if rid not in self._finished_at
+            and rid not in pending_aborts
+            and not ((request := requests.get(rid)) and request.is_finished())
         ]
         ceiling = 0
         watermark = 0
@@ -883,16 +1065,22 @@ class EngineCore:
             advice = f"{advice}."
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
+            request = requests.get(rid)
             self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
             if collector is not None:
+                phase = (
+                    "during generation"
+                    if request is not None and request.num_output_tokens
+                    else "mid-prefill"
+                )
                 # Name the watermark that actually tripped; printing only the
                 # ceiling reads as "usage below limit yet aborted" (#2321).
                 if reason is not None:
                     error_msg = reason
                 elif watermark > 0 and ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, abort threshold "
                         f"(hard watermark) {watermark_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
@@ -900,14 +1088,14 @@ class EngineCore:
                     )
                 elif ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
                         f"{advice}"
                     )
                 else:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB). "
                         f"{advice}"
                     )
@@ -1259,17 +1447,25 @@ class EngineCore:
 
         self.scheduler._engine_teardown = teardown
 
+        def drain_gpu_errors() -> None:
+            _drop_pending_gpu_errors(self._mlx_stream)
+
         # Both shutdown() and deep_reset() touch the engine stream (directly
         # or via _drain_pending_async_removes / _do_abort_request). The
         # stream is bound to the engine's executor thread, so dispatch both
         # through the executor. Rejection cannot safely move MLX cleanup
-        # onto the close caller's thread.
-        for fn in (self.scheduler.shutdown, self.scheduler.deep_reset):
+        # onto the close caller's thread. Errors a GPU reset left on the
+        # stream are drained first so the two steps do not stop on them.
+        for fn in (
+            drain_gpu_errors,
+            self.scheduler.shutdown,
+            self.scheduler.deep_reset,
+        ):
             fn_name = getattr(fn, "__name__", repr(fn))
             try:
                 teardown.set_phase(fn_name)
                 self._mlx_executor.submit(fn).result(
-                    timeout=teardown.remaining(mlx=fn_name == "deep_reset")
+                    timeout=teardown.remaining(mlx=fn_name != "shutdown")
                 )
             except concurrent.futures.TimeoutError:
                 fatal_exit(
@@ -1455,7 +1651,13 @@ class AsyncEngineCore:
             **kwargs,
         )
 
-    async def abort_request(self, request_id: str) -> bool:
+    async def abort_request(
+        self,
+        request_id: str,
+        *,
+        reason: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
         """Abort a request."""
         engine = getattr(self, "engine", None)
         if engine is None:
@@ -1464,7 +1666,9 @@ class AsyncEngineCore:
                 request_id,
             )
             return False
-        return await engine.abort_request(request_id)
+        return await engine.abort_request(
+            request_id, reason=reason, error_code=error_code
+        )
 
     async def abort_all_requests(
         self,

@@ -1,10 +1,8 @@
 class Omlx < Formula
-  CUSTOM_KERNELS = %w[bonsai decode_fast glm_moe_dsa minimax_m3 qwen35_prefill].freeze
-
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.7.0rc1.tar.gz"
-  sha256 "202f0f2187fd530a11be59ed1c4942b8a38dc1eea9428308f8b20b0e3a803d56"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.7.tar.gz"
+  sha256 "23be6f78c997bc9cfd8135ae762c69c09d06c4b9c55077dd4a633b494df80ab4"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -14,6 +12,8 @@ class Omlx < Formula
   option "with-grammar", "Install xgrammar for structured output (requires torch, ~2GB)"
 
   depends_on "rust" => :build
+  # Homebrew: builds use the CLT SDK unless Xcode is required, and mlx links Xcode SDK frameworks (#6566).
+  depends_on xcode: :build if build.with?("custom-kernel")
   depends_on arch: :arm64
   depends_on macos: :sequoia
   depends_on "python@3.11"
@@ -25,12 +25,8 @@ class Omlx < Formula
     skip_clean "libexec" if MacOS.version >= "27"
   end
 
-  # mlx-audio pins mlx-lm==0.31.1 which conflicts with omlx's git-pinned
-  # mlx-lm. Fetch source separately so we can patch the pin before install.
-  resource "mlx-audio" do
-    url "https://github.com/Blaizzy/mlx-audio.git",
-      revision: "51753266e0a4f766fd5e6fbc46652224efc23981"
-  end
+  # Homebrew: rewriting the @rpath dylib ID of a prebuilt wheel without header room fails the install (#6557).
+  preserve_rpath
 
   # Kokoro's English G2P path uses misaki + spaCy. Bundle the spaCy
   # language model so the first TTS request does not download into the
@@ -45,12 +41,19 @@ class Omlx < Formula
     run [opt_bin/"omlx", "serve"]
     keep_alive true
     working_dir var
+    process_type :interactive
     log_path var/"log/omlx.log"
     error_log_path var/"log/omlx.log"
-    environment_variables PATH: std_service_path_env
+    # launchd KeepAlive respawns the process, so it is a supervisor in the
+    # sense /admin/api/server/restart expects: declare it so the dashboard
+    # restart button works under `brew services` instead of returning 503.
+    environment_variables PATH: std_service_path_env,
+                          OMLX_SUPERVISED: "launchd"
   end
 
   def install
+    confirm_install_without_custom_kernel if build.without?("custom-kernel") && !any_version_installed?
+
     # Create venv with pip so dependency resolution works properly
     system "python3.11", "-m", "venv", libexec
 
@@ -79,15 +82,37 @@ class Omlx < Formula
     end
 
     # Every pip step must share these flags; a later step without --no-binary
-    # (e.g. mlx-audio) can clobber a source-built package with a prebuilt
-    # wheel that fails dlopen on macOS 27 (#2110).
+    # can clobber a source-built package with a prebuilt wheel that fails
+    # dlopen on macOS 27 (#2110).
     pip_install = [libexec/"bin/pip", "install", *pip_flags, "--no-binary", no_binary]
 
     if build.with?("custom-kernel")
-      kernel_sources = CUSTOM_KERNELS.map do |kernel|
-        buildpath/"omlx/custom_kernels/#{kernel}/csrc"
+      # Execute the compiler rather than looking for it. `xcrun -f metal` only
+      # asks whether a file named `metal` is on the search path, and since Xcode
+      # 26 that file is a shim that forwards to the separately downloaded Metal
+      # toolchain. The shim is present whether or not the toolchain behind it is
+      # usable, so the lookup succeeds and the build then fails much later with
+      # an opaque CMake error in the metallib targets. Running the compiler is
+      # the only check that agrees with whether the build will work.
+      unless quiet_system("/usr/bin/xcrun", "metal", "--version")
+        odie <<~EOS
+          --with-custom-kernel requires the Metal compiler, but `xcrun metal --version` failed.
+          It ships with full Xcode, and on current Xcode versions is a separate component:
+
+            xcodebuild -downloadComponent MetalToolchain
+
+          If the component is already installed, a stale xcrun lookup cache causes this
+          same failure and is worth clearing first, because it costs nothing:
+
+            rm -f "${TMPDIR:-/tmp}/xcrun_db"
+
+          Otherwise install omlx without the custom kernels: brew install omlx
+        EOS
       end
-      unless kernel_sources.all?(&:directory?)
+
+      # Each kernel package keeps its sources in <package>/csrc; the package
+      # list comes from the tarball itself so any release layout builds.
+      unless (buildpath/"omlx/custom_kernels").glob("*/csrc").any?(&:directory?)
         odie "--with-custom-kernel requires oMLX custom kernel sources; use --HEAD or a release that includes them"
       end
 
@@ -98,8 +123,11 @@ class Omlx < Formula
       ENV.append "CMAKE_ARGS", "-DPython_EXECUTABLE=#{libexec}/bin/python"
     end
 
-    # Install omlx (with optional grammar extra for structured output)
-    install_spec = build.with?("grammar") ? "#{buildpath}[grammar]" : buildpath.to_s
+    # [audio] is the only source of mlx-audio and of the Kokoro G2P stack
+    # (misaki, spaCy) that the spaCy model check below needs. [cluster] adds
+    # zeroconf, the only way the Cluster tab finds NVIDIA prefill helpers.
+    extras = build.with?("grammar") ? "audio,cluster,grammar" : "audio,cluster"
+    install_spec = "#{buildpath}[#{extras}]"
     system(*pip_install, install_spec)
 
     if build.with?("custom-kernel")
@@ -108,12 +136,6 @@ class Omlx < Formula
       Dir.chdir(libexec) do
         verify_custom_kernels(libexec/"bin/python")
       end
-    end
-
-    # Install mlx-audio with patched mlx-lm pin to avoid version conflict
-    resource("mlx-audio").stage do
-      inreplace "pyproject.toml", '"mlx-lm==0.31.1"', '"mlx-lm>=0.31.1"'
-      system(*pip_install, ".[all]")
     end
 
     # Install the spaCy English model required by misaki for Kokoro TTS.
@@ -125,9 +147,6 @@ class Omlx < Formula
            spacy_model_wheel
     system libexec/"bin/python", "-c",
            "import spacy; spacy.load('en_core_web_sm')"
-
-    # python-multipart is declared in omlx's [audio] extra, not in mlx-audio
-    system(*pip_install, "python-multipart>=0.0.5")
 
     bin.install_symlink Dir[libexec/"bin/omlx"]
   end
@@ -145,6 +164,41 @@ class Omlx < Formula
                                  "import site; print(site.getsitepackages()[0])").chomp
     patch_xgrammar(python, site) if build.with?("grammar")
     fix_custom_kernel_rpaths(python, site) if build.with?("custom-kernel")
+  end
+
+  def caveats
+    return if build.with?("custom-kernel")
+
+    <<~EOS
+      oMLX is installed without the native custom kernels.
+      GLM-5.2, MiniMax M3, Bonsai, Qwen3.5/3.6/4 and other models run on much slower
+      generic paths and use more memory. To build the kernels (needs full Xcode with
+      the Metal toolchain):
+        brew reinstall jundot/omlx/omlx --with-custom-kernel
+    EOS
+  end
+
+  def confirm_install_without_custom_kernel
+    opoo <<~EOS
+      Installing oMLX without the native custom kernels is not recommended.
+      GLM-5.2, MiniMax M3, Bonsai, Qwen3.5/3.6/4 and other models fall back to much
+      slower generic paths and use more memory (GLM-5.2 prefill is about 30x slower).
+      Install with the kernels instead (needs full Xcode with the Metal toolchain):
+        brew install jundot/omlx/omlx --with-custom-kernel
+    EOS
+    print "Install without the custom kernels and accept the slower speed? [y/N] (cancels in 30s) "
+    $stdout.flush
+    # Homebrew: builds run on a pseudo-terminal with no EOF, so an untimed read hangs unattended installs.
+    answer = $stdin.gets if $stdin.wait_readable(30)
+    puts if answer.nil?
+    return if %w[y yes].include?(answer.to_s.strip.downcase)
+
+    odie <<~EOS
+      Installation cancelled. Install with the custom kernels:
+        brew install jundot/omlx/omlx --with-custom-kernel
+      To install without them from a script, answer the prompt on stdin:
+        echo y | brew install jundot/omlx/omlx
+    EOS
   end
 
   # Patch the macOS arm64 xgrammar wheel so its native binding loads.
@@ -232,18 +286,19 @@ class Omlx < Formula
 
   def verify_custom_kernels(python)
     system python, "-c", <<~PYTHON
-      import importlib
-      failed = {}
-      for package in #{CUSTOM_KERNELS.inspect}:
-          fast = importlib.import_module(f"omlx.custom_kernels.{package}.fast")
-          if not fast.is_native_available():
-              failed[package] = str(fast.import_error())
-      assert not failed, failed
+      from omlx.custom_kernels import native_kernel_status
+      status = native_kernel_status()
+      failed = {name: report["import_error"] for name, report in status.items()
+                if not report["available"]}
+      assert status and not failed, failed
     PYTHON
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/omlx --version")
+    system libexec/"bin/python", "-c",
+           "import pathlib, omlx_web; " \
+           "assert (pathlib.Path(omlx_web.__file__).parent / 'templates/dashboard.html').is_file()"
     system libexec/"bin/python", "-c",
            "import spacy; spacy.load('en_core_web_sm')"
     verify_custom_kernels(libexec/"bin/python") if build.with?("custom-kernel")

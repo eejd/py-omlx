@@ -20,7 +20,7 @@
 //                                         • install POSIX SignalHandlers
 //                                         • flip to .accessory next tick
 //                                           (Dock icon hides; menubar stays)
-//   applicationWillTerminate        → await server.stop(timeout: 10)
+//   applicationWillTerminate        → server.reapSync(timeout: 8)
 //
 // Dock-icon toggle
 //   Any time an in-app NSWindow becomes main → .regular (Dock icon shows).
@@ -40,19 +40,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var welcomeController: WelcomeWindowController?
     private var welcomeCloseObserver: NSObjectProtocol?
 
-    /// Set true by `requestQuit()` to permit a real terminate. Cmd-Q / Dock
-    /// Quit / "Quit oMLX" from the application menu all route through
-    /// `applicationShouldTerminate`, which (when this flag is false) closes
-    /// any visible app window instead of terminating — preserving the
-    /// menubar status item + the running server. The menubar's own "Quit"
-    /// item flips this flag before triggering termination.
-    private var explicitQuitRequested: Bool = false
-
-    /// Set true by `hideWindowsAndDropDockIcon()` so the willCloseNotification
-    /// observer knows this close was app-initiated (Cmd-Q / Dock Quit) and
-    /// should drop the Dock icon. When false, the close came from the user
-    /// clicking the red traffic-light button — leave the Dock icon up so
-    /// the user can click it to bring the window back.
     private var dropDockIconOnNextClose: Bool = false
 
     /// Appearance → "Show Dock Icon". While true, every `.accessory` drop is
@@ -65,13 +52,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// UserDefaults notification only triggers policy work on real flips.
     private var lastAppliedDockIconPref: Bool?
 
-    func requestQuit() {
-        explicitQuitRequested = true
+    /// Quits for real and opens this bundle again after the process exits,
+    /// for permissions that apply only to a new process.
+    func relaunch() {
+        // Gives up after 60 s, so a quit that never happens does not reopen the app later.
+        let script = """
+            i=0; while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null && [ $i -lt 300 ]; \
+            do /bin/sleep 0.2; i=$((i+1)); done; \
+            /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null || /usr/bin/open "$0"
+            """
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", script, Bundle.main.bundlePath]
+        do {
+            try helper.run()
+        } catch {
+            NSLog("oMLX: relaunch helper failed to start: \(error)")
+            return
+        }
         NSApp.terminate(nil)
     }
 
-    /// Cmd-Q / Dock → Quit path: hide every titled window AND set
-    /// `.accessory` so the Dock icon vanishes. Server + menubar stay alive.
     func hideWindowsAndDropDockIcon() {
         dropDockIconOnNextClose = true
         var hidAny = false
@@ -161,13 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: UserDefaults.didChangeNotification,
             object: UserDefaults.standard
         )
-        services.updates.setTerminateForUpdate { [weak self] in
-            if let self {
-                self.requestQuit()
-            } else {
-                NSApp.terminate(nil)
-            }
-        }
+        services.relaunchApp = { [weak self] in self?.relaunch() }
         services.updates.setPresentUpdateConfirmation { [weak self] in
             self?.presentAppView()
         }
@@ -179,6 +174,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSLog("oMLX: CLI shim setup failed — \(error)")
             }
             startControlServer()
+            services.askAI.start(services: services) { [weak self] in
+                guard let self else { return }
+                self.services.requestedSection = .askAI
+                self.presentAppView()
+            }
         }
 
         let config = AppConfig.load()
@@ -200,22 +200,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleCLISetupResult(_ result: ShellEnvWriter.CLISetupResult) {
-        guard case .needsShellPathPrompt(let reason) = result else { return }
         guard !ShellEnvWriter.shouldSuppressCLIPathPrompt() else { return }
-        promptForShellPathExport(reason: reason)
+        switch result {
+        case .publicCommandReady:
+            break
+        case .needsShellPathPrompt(let reason):
+            var message = """
+            oMLX installed the `omlx` command at ~/.omlx/bin/omlx, but that folder is not on your PATH.
+
+            To make `omlx` available in new Terminal sessions, oMLX can add a small PATH block to your shell init file. This only happens if you choose Update Shell File.
+            """
+            if !reason.isEmpty {
+                message += "\n\n\(reason)"
+            }
+            promptForCLIPathChange(
+                title: "Enable `omlx` in Terminal?",
+                message: message,
+                confirmTitle: "Update Shell File"
+            ) {
+                try ShellEnvWriter.ensureShellPathExport()
+            }
+        case .legacyPublicLink(let path, let shellPathInstalled):
+            let folder = (path as NSString).deletingLastPathComponent
+            let next = shellPathInstalled
+                ? "The `omlx` command already works through ~/.omlx/bin, so this link is no longer needed."
+                : "oMLX can remove this link and add ~/.omlx/bin to PATH in your shell init file instead. The `omlx` command keeps working in new Terminal sessions."
+            promptForCLIPathChange(
+                title: "Move the `omlx` command out of \(folder)?",
+                message: """
+                An earlier version of oMLX created \(path). oMLX no longer puts files in shared folders like Homebrew's bin directory.
+
+                \(next)
+                """,
+                confirmTitle: shellPathInstalled ? "Remove Link" : "Remove Link and Update Shell File"
+            ) {
+                // Add the PATH block first so a failed rc write keeps the old link working.
+                try ShellEnvWriter.ensureShellPathExport()
+                try ShellEnvWriter.removeLegacyPublicLink(atPath: path)
+            }
+        }
     }
 
-    private func promptForShellPathExport(reason: String) {
+    private func promptForCLIPathChange(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        onConfirm: () throws -> Void
+    ) {
         let alert = NSAlert()
-        alert.messageText = "Enable `omlx` in Terminal?"
-        alert.informativeText = """
-        oMLX could not create a public `omlx` command in /opt/homebrew/bin or /usr/local/bin.
-
-        To make `omlx` available in new Terminal sessions, oMLX can add a small PATH block to your shell init file. This only happens if you choose Update Shell File.
-
-        \(reason)
-        """
-        alert.addButton(withTitle: "Update Shell File")
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirmTitle)
         alert.addButton(withTitle: "Dismiss Now")
         alert.addButton(withTitle: "Don't Ask Again")
         alert.window.level = .floating
@@ -223,9 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             do {
-                try ShellEnvWriter.ensureShellPathExport()
+                try onConfirm()
             } catch {
-                NSLog("oMLX: CLI shell path setup failed — \(error)")
+                NSLog("oMLX: CLI path setup failed: \(error)")
             }
         case .alertThirdButtonReturn:
             ShellEnvWriter.suppressCLIPathPromptForever()
@@ -263,8 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.services.requestedSection = .appearance
                 self.presentAppView()
-            },
-            requestQuit:  { [weak self] in self?.requestQuit() }
+            }
         )
     }
 
@@ -302,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let server = ServerProcess(
                 runtime: runtime,
                 bindAddress: config.bindAddress,
+                tlsEnabled: config.tlsEnabled,
                 port: config.port,
                 basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
             )
@@ -396,10 +431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let stillVisible = NSApp.windows.contains { other in
                 other !== win && other.isVisible && self.isAppOwnedWindow(other)
             }
-            // Only drop to .accessory when the app initiated the close (Cmd-Q /
-            // Dock Quit / Welcome wizard finish). Red-button close keeps the
-            // Dock icon up so clicking it can re-open the window via
-            // applicationShouldHandleReopen.
             if !stillVisible, shouldDropDockIcon, !self.dockIconAlwaysVisible {
                 NSApp.setActivationPolicy(.accessory)
             }
@@ -466,7 +497,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Close before Start Server is cancellation: no menubar, no settings,
         // no base directory. Quit completely so relaunch shows Welcome again.
         guard server != nil else {
-            explicitQuitRequested = true
             NSApp.terminate(nil)
             return
         }
@@ -480,49 +510,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Graceful stop. SIGKILL fallback is inside ServerProcess.stop().
-        // We can't await indefinitely here — AppKit will eventually time
-        // us out — so we run a short synchronous reap as belt-and-suspenders
-        // (SignalHandlers also covers most external-kill paths).
         NotificationCenter.default.removeObserver(self)
         controlServer?.stop()
         controlServer = nil
-
-        guard let server else { return }
-        let group = DispatchGroup()
-        group.enter()
-        Task { @MainActor in
-            await server.stop(timeout: 8)
-            group.leave()
-        }
-        _ = group.wait(timeout: .now() + 9)
-        server.reapSync(timeout: 1)
+        services.askAI.shutdown()
+        // Reap synchronously. An async stop needs the main actor, which this
+        // method blocks until it returns.
+        server?.reapSync(timeout: 8)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Menubar app — never quit on window close.
         false
-    }
-
-    /// Intercept terminate so Cmd-Q / Dock → Quit *only* close the window.
-    /// The single real-quit path is the menubar status item's "Quit oMLX",
-    /// which routes through `requestQuit()` to set the explicit flag.
-    ///
-    /// Notes:
-    /// - We always cancel terminate when the explicit flag isn't set.
-    ///   SwiftUI's Window scene appears to dismiss the window before
-    ///   `applicationShouldTerminate` runs, so a "no visible windows"
-    ///   guard fires when we'd really want to keep cancelling.
-    /// - We use `close()`, not `performClose(_:)`. SwiftUI's window has a
-    ///   delegate that vetoes `windowShouldClose:` in some cases — `close()`
-    ///   bypasses that and reliably hides the window + fires
-    ///   `willClose`/`didClose` so the Dock-icon observer drops to
-    ///   `.accessory`.
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if explicitQuitRequested { return .terminateNow }
-        // Same close path used by the SwiftUI Cmd-Q command in oMLXApp.swift.
-        hideWindowsAndDropDockIcon()
-        return .terminateCancel
     }
 
     private func startControlServer() {

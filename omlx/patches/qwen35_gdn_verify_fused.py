@@ -32,11 +32,14 @@ from functools import cache
 
 import mlx.core as mx
 
+from ..custom_kernels.nax_skinny_qmm import gpu_cores
+from ..utils.hardware import get_apple_gpu_generation
 from . import qwen35_verify_qmm
 
 logger = logging.getLogger(__name__)
 
 _KERNELS: dict = {}
+_MEGA_HEADS_PER_CORE = 1.5
 _PATCHED = False
 _NORM_CLASS: type | None = None
 
@@ -69,16 +72,14 @@ inline float gdn_decay(InT a, InT dt, float neg_a) {
     return metal::precise::exp(neg_a * static_cast<float>(sp));
 }
 
+// MLX's Sigmoid functor, rounded to InT once.
 template <typename InT>
 inline float gdn_beta(InT x) {
-    InT ax = static_cast<InT>(metal::abs(static_cast<float>(x)));
-    InT e = static_cast<InT>(metal::precise::exp(static_cast<float>(ax)));
-    auto y = 1 / (1 + e);
-    InT r = (x < 0) ? y : 1 - y;
-    return static_cast<float>(r);
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return static_cast<float>(static_cast<InT>((x < InT(0)) ? y : 1 - y));
 }
 
-// MLX's half softplus and sigmoid round every half op, which fast math would
+// MLX's half softplus rounds every half op, which fast math would
 // fuse away here, so each step runs in float and rounds to half explicitly.
 inline half gdn_h(float x) {
     return static_cast<half>(x);
@@ -112,14 +113,6 @@ inline float gdn_decay(half a, half dt, float neg_a) {
     return metal::precise::exp(neg_a * static_cast<float>(sp));
 }
 
-inline float gdn_beta(half x) {
-    half ax = metal::abs(x);
-    half e = gdn_h(metal::precise::exp(static_cast<float>(ax)));
-    half d = gdn_h(1.0f + static_cast<float>(e));
-    half y = gdn_h(metal::precise::divide(1.0f, static_cast<float>(d)));
-    half r = (x < half(0)) ? y : gdn_h(1.0f - static_cast<float>(y));
-    return static_cast<float>(r);
-}
 """
 
 _PROLOGUE = """
@@ -305,6 +298,239 @@ def _sigmoid_exp():
     return None
 
 
+_MEGA_BODY = """
+    constexpr int NK = Dk / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint n = threadgroup_position_in_grid.z;
+    uint b_idx = n / Hv;
+    uint hv = n % Hv;
+    uint hk = hv / (Hv / Hk);
+
+    threadgroup InT sq[T * Dk];
+    threadgroup InT sk[T * Dk];
+    threadgroup float sy[T * Dv];
+    threadgroup float tg_g[T];
+    threadgroup float tg_b[T];
+    __REPLAY_DECL__
+
+    float neg_a = -metal::precise::exp(static_cast<float>(A_log[hv]));
+    InT dtb = dt_bias[hv];
+
+    for (int t = int(sg); t < T; t += 8) {
+        auto qp = q + ((b_idx * T + t) * Hk + hk) * Dk + lane * NK;
+        auto kp = k + ((b_idx * T + t) * Hk + hk) * Dk + lane * NK;
+        for (int i = 0; i < NK; ++i) {
+            sq[t * Dk + lane * NK + i] = qp[i];
+            sk[t * Dk + lane * NK + i] = kp[i];
+        }
+    }
+    if (sg == 0 && int(lane) < T) {
+        int gi = (b_idx * T + lane) * Hv + hv;
+        tg_g[lane] = gdn_decay(a[gi], dtb, neg_a);
+        tg_b[lane] = gdn_beta(b[gi]);
+    }
+    __REPLAY_LOAD__
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int PAIRS = Dv / 16;
+    auto st_base = state_in + n * Dv * Dk + lane * NK;
+    __REPLAY_OUT_BASE__
+
+    float st0[NK], st1[NK];
+    float nx0[NK], nx1[NK];
+    {
+        uint dv0 = sg * 2;
+        uint dv1 = dv0 + 1;
+        auto s0 = st_base + dv0 * Dk;
+        auto s1 = st_base + dv1 * Dk;
+        for (int i = 0; i < NK; ++i) {
+            st0[i] = static_cast<float>(s0[i]);
+            st1[i] = static_cast<float>(s1[i]);
+        }
+    }
+
+    for (int pair = 0; pair < PAIRS; ++pair) {
+        uint dv0 = sg * 2 + uint(pair) * 16;
+        uint dv1 = dv0 + 1;
+        if (pair + 1 < PAIRS) {
+            uint ndv0 = dv0 + 16;
+            uint ndv1 = ndv0 + 1;
+            auto s0 = st_base + ndv0 * Dk;
+            auto s1 = st_base + ndv1 * Dk;
+            for (int i = 0; i < NK; ++i) {
+                nx0[i] = static_cast<float>(s0[i]);
+                nx1[i] = static_cast<float>(s1[i]);
+            }
+        }
+        __REPLAY_STEP__
+        for (int t = 0; t < T; ++t) {
+            float gt = tg_g[t];
+            float bt = tg_b[t];
+            auto kp = sk + t * Dk + lane * NK;
+            auto qp = sq + t * Dk + lane * NK;
+            float kv0 = 0.0f, kv1 = 0.0f;
+            float kreg[NK];
+            for (int i = 0; i < NK; ++i) {
+                kreg[i] = static_cast<float>(kp[i]);
+                st0[i] *= gt;
+                st1[i] *= gt;
+                kv0 += st0[i] * kreg[i];
+                kv1 += st1[i] * kreg[i];
+            }
+            kv0 = simd_sum(kv0);
+            kv1 = simd_sum(kv1);
+            uint vbase = ((b_idx * T + t) * Hv + hv) * Dv;
+            float d0 = (static_cast<float>(v[vbase + dv0]) - kv0) * bt;
+            float d1 = (static_cast<float>(v[vbase + dv1]) - kv1) * bt;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (int i = 0; i < NK; ++i) {
+                float qv = static_cast<float>(qp[i]);
+                st0[i] += kreg[i] * d0;
+                st1[i] += kreg[i] * d1;
+                acc0 += st0[i] * qv;
+                acc1 += st1[i] * qv;
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0) {
+                sy[t * Dv + dv0] = static_cast<float>(static_cast<InT>(acc0));
+                sy[t * Dv + dv1] = static_cast<float>(static_cast<InT>(acc1));
+            }
+        }
+        if (pair + 1 < PAIRS) {
+            for (int i = 0; i < NK; ++i) {
+                st0[i] = nx0[i];
+                st1[i] = nx1[i];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t = int(sg); t < T; t += 8) {
+        uint row = (b_idx * T + t) * Hv + hv;
+        auto yp = sy + t * Dv + lane * 4;
+        float x[4];
+        float ss = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            x[i] = yp[i];
+            ss += x[i] * x[i];
+        }
+        ss = simd_sum(ss);
+        float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
+        auto zp = z + row * 128 + lane * 4;
+        auto op = out + row * 128 + lane * 4;
+        float part = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
+            float g = static_cast<float>(zp[i]);
+            float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
+            float sig = (g < 0) ? sy_g : 1 - sy_g;
+            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            op[i] = o;
+            part += float(o);
+        }
+        for (int off = 1; off < 16; off <<= 1)
+            part += simd_shuffle_xor(part, ushort(off));
+        if ((lane & 15) == 0)
+            xs[row * 2 + lane / 16] = part;
+    }
+"""
+
+_MEGA_REPLAY_DECL = """
+    threadgroup float tg_pg[32];
+    threadgroup float tg_pb[32];
+    int keep = keep_rows[b_idx];
+"""
+
+_MEGA_REPLAY_LOAD = """
+    if (sg == 1 && int(lane) < keep) {
+        int gi = (b_idx * P + lane) * Hv + hv;
+        tg_pg[lane] = gdn_decay(pa[gi], dtb, neg_a);
+        tg_pb[lane] = gdn_beta(pb[gi]);
+    }
+"""
+
+_MEGA_REPLAY_OUT_BASE = """
+    auto so_base = state_out + n * Dv * Dk + lane * NK;
+"""
+
+_MEGA_REPLAY_STEP = """
+        for (int t = 0; t < keep; ++t) {
+            float gt = tg_pg[t];
+            float bt = tg_pb[t];
+            auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+            float kv0 = 0.0f, kv1 = 0.0f;
+            float kreg[NK];
+            for (int i = 0; i < NK; ++i) {
+                kreg[i] = static_cast<float>(kp[i]);
+                st0[i] *= gt;
+                st1[i] *= gt;
+                kv0 += st0[i] * kreg[i];
+                kv1 += st1[i] * kreg[i];
+            }
+            kv0 = simd_sum(kv0);
+            kv1 = simd_sum(kv1);
+            uint vbase = ((b_idx * P + t) * Hv + hv) * Dv;
+            float d0 = (static_cast<float>(pv[vbase + dv0]) - kv0) * bt;
+            float d1 = (static_cast<float>(pv[vbase + dv1]) - kv1) * bt;
+            for (int i = 0; i < NK; ++i) {
+                st0[i] += kreg[i] * d0;
+                st1[i] += kreg[i] * d1;
+            }
+        }
+        auto o0 = so_base + dv0 * Dk;
+        auto o1 = so_base + dv1 * Dk;
+        for (int i = 0; i < NK; ++i) {
+            o0[i] = st0[i];
+            o1[i] = st1[i];
+        }
+"""
+
+
+_MEGA_REPLAY_PARTS = {
+    "__REPLAY_DECL__": _MEGA_REPLAY_DECL,
+    "__REPLAY_LOAD__": _MEGA_REPLAY_LOAD,
+    "__REPLAY_OUT_BASE__": _MEGA_REPLAY_OUT_BASE,
+    "__REPLAY_STEP__": _MEGA_REPLAY_STEP,
+}
+
+
+def _mega_kernel(replay: bool, eps: float):
+    key = ("mega", replay, float(eps))
+    kernel = _KERNELS.get(key)
+    if kernel is not None:
+        return kernel
+    inputs = ["state_in", "A_log", "dt_bias"]
+    outputs = ["out", "xs"]
+    body = _MEGA_BODY
+    for marker, part in _MEGA_REPLAY_PARTS.items():
+        body = body.replace(marker, part if replay else "")
+    if replay:
+        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        outputs.append("state_out")
+    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
+        "EPS", f"{float(eps)!r}f"
+    )
+    name = (
+        "omlx_gdn_verify_mega"
+        + ("_replay" if replay else "")
+        + "_eps"
+        + f"{eps:.0e}".replace("-", "m")
+    )
+    kernel = mx.fast.metal_kernel(
+        name=name,
+        input_names=inputs,
+        output_names=outputs,
+        source=body,
+        header=_HELPERS,
+    )
+    _KERNELS[key] = kernel
+    return kernel
+
+
 def _norm_gate_kernel(eps: float):
     key = ("norm_gate", float(eps))
     kernel = _KERNELS.get(key)
@@ -331,8 +557,8 @@ def _geometry(layer, batch):
     )
 
 
-def fused_eligible(layer, q, cache, length) -> bool:
-    """One block covering the whole speculative window, stock norm, bf16/fp16."""
+def replay_eligible(layer, q, cache, length) -> bool:
+    """One bf16/fp16 block over the whole speculative window that replay can commit."""
     transaction = getattr(cache, "_speculation", None)
     state = cache[1]
     return (
@@ -340,16 +566,24 @@ def fused_eligible(layer, q, cache, length) -> bool:
         and transaction is not None
         and transaction["length"] == length
         and 1 not in transaction["records"]
-        and isinstance(layer.norm, _NORM_CLASS)
         and q.dtype in (mx.bfloat16, mx.float16)
         and layer.head_k_dim == 128
         and layer.head_v_dim == 128
         and layer.num_v_heads % layer.num_k_heads == 0
         and layer.A_log.dtype == q.dtype
         and layer.dt_bias.dtype == q.dtype
-        and layer.norm.weight.dtype == q.dtype
         and (state is None or state.dtype == mx.float32)
+        and (state is None or state.shape[0] == q.shape[0])
         and length <= 32
+    )
+
+
+def fused_eligible(layer, q, cache, length) -> bool:
+    """A replayable block whose stock norm the fused kernel also computes."""
+    return (
+        replay_eligible(layer, q, cache, length)
+        and isinstance(layer.norm, _NORM_CLASS)
+        and layer.norm.weight.dtype == q.dtype
         and _sigmoid_exp() is not None
     )
 
@@ -410,6 +644,25 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
+    if (
+        length <= 16
+        and get_apple_gpu_generation() >= 17
+        and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
+    ):
+        width = geo["Hv"] * geo["Dv"]
+        out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
+            inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
+            template=template,
+            grid=(32, 8, batch * geo["Hv"]),
+            threadgroup=(32, 8, 1),
+            output_shapes=[(batch, length, width), (batch * length, width // 64)]
+            + output_shapes[1:],
+            output_dtypes=[q.dtype, mx.float32] + output_dtypes[1:],
+        )
+        qwen35_verify_qmm.register_group_sums(out, sums)
+        start = final[0] if replay else state
+        record_block(cache, 1, layer, start, (k, v, a, b), length)
+        return out
     inputs += [q, k, v, a, b]
     outs = _kernel(True, replay)(
         inputs=inputs,
@@ -440,10 +693,17 @@ def record_block(cache, index, layer, start, rows, length):
     """Record a replayable block; the slot holds its lazy final state."""
     full = mx.full((start.shape[0],), length, dtype=mx.int32)
     final = replay_state(layer, start, rows, full)
-    transaction = cache._speculation
-    transaction["records"][int(index)] = ("replay", start, rows, int(length), layer)
+    record = ("replay", start, rows, int(length), layer, final)
+    cache._speculation["records"][int(index)] = record
     cache[index] = final
     cache._omlx_gdn_pending = (final, start, rows, full)
+
+
+def record_replay(cache, index, layer, start, rows, length, final):
+    """Record a block computed outside the fused kernel by its rows only."""
+    record = ("replay", start, rows, int(length), layer, final)
+    cache._speculation["records"][int(index)] = record
+    cache[index] = final
 
 
 def record_window(cache, index, previous, rows, width):
@@ -475,18 +735,58 @@ def _commit_window(cache, index, record, lengths):
 
 
 def _commit_replay(cache, index, record, lengths):
-    _, start, rows, _length, layer = record
+    _, start, rows, length, layer, final = record
     if all(value == 0 for value in lengths):
         cache[index] = start
+        return
+    if all(value == length for value in lengths):
+        cache[index] = final
         return
     keep = mx.array(lengths, dtype=mx.int32)
     state = replay_state(layer, start, rows, keep)
     cache[index] = state
-    cache._omlx_gdn_pending = (state, start, rows, keep)
+    # Only the fused verify of the next block reads the pending replay.
+    pending = getattr(cache, "_omlx_gdn_pending", None)
+    if pending is not None and pending[1] is start:
+        cache._omlx_gdn_pending = (state, start, rows, keep)
+
+
+def deferred_states_ready(cache, index, length) -> bool:
+    """Whether ``record_deferred_states`` can record slot ``index`` for one
+    block covering the whole speculative window."""
+    transaction = getattr(cache, "_speculation", None)
+    return (
+        _PATCHED
+        and transaction is not None
+        and transaction["length"] == length
+        and int(index) not in transaction["records"]
+    )
+
+
+def record_deferred_states(cache, index, start, final, length, resolve):
+    """Record a recurrent slot without its per-token states: a commit keeping
+    ``0 < m < length`` tokens assigns ``resolve(m)`` (a lazy recomputation
+    of the state after ``m`` tokens), ``m = length`` keeps ``final`` and
+    ``m = 0`` restores ``start``."""
+    transaction = cache._speculation
+    transaction["records"][int(index)] = ("deferred", start, final, int(length), resolve)
+
+
+def _commit_deferred(cache, index, record, lengths):
+    _, start, final, length, resolve = record
+    if all(value == 0 for value in lengths):
+        cache[index] = start
+    elif all(value == length for value in lengths):
+        cache[index] = final
+    elif len(set(lengths)) == 1:
+        cache[index] = resolve(lengths[0])
+    else:
+        cache[index] = resolve(lengths)
 
 
 def apply_arrays_cache_replay_patch() -> bool:
-    """Teach ArraysCache transactions the ``replay`` and ``window_pair`` kinds."""
+    """Teach ArraysCache transactions the ``replay``, ``window_pair`` and
+    ``deferred`` kinds."""
     global _PATCHED, _NORM_CLASS
     if _PATCHED:
         return True
@@ -498,7 +798,7 @@ def apply_arrays_cache_replay_patch() -> bool:
 
     def _recorded_length(self, index):
         record = self._speculation["records"].get(index)
-        if record is not None and record[0] == "replay":
+        if record is not None and record[0] in ("replay", "deferred"):
             return record[3]
         if record is not None and record[0] == "window_pair":
             return record[2].shape[1]
@@ -511,7 +811,7 @@ def apply_arrays_cache_replay_patch() -> bool:
             custom = {
                 index: record
                 for index, record in transaction["records"].items()
-                if record[0] in ("replay", "window_pair")
+                if record[0] in ("replay", "window_pair", "deferred")
             }
         if not custom:
             return orig_commit(self, lengths, generation)
@@ -524,6 +824,8 @@ def apply_arrays_cache_replay_patch() -> bool:
         for index, record in custom.items():
             if record[0] == "replay":
                 _commit_replay(self, index, record, resolved)
+            elif record[0] == "deferred":
+                _commit_deferred(self, index, record, resolved)
             else:
                 _commit_window(self, index, record, resolved)
 

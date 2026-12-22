@@ -56,6 +56,14 @@ final class ReleasesCheckerTests: XCTestCase {
         XCTAssertEqual(selected?.tagName, "v0.4.1.dev1")
     }
 
+    func testEffectiveChannelFollowsInstalledBuild() {
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.0"), .stable)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.0rc1"), .releaseCandidate)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.1.dev1"), .dev)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.releaseCandidate, currentVersion: "0.4.1.dev1"), .dev)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.dev, currentVersion: "0.4.0"), .dev)
+    }
+
     func testFindMatchingDMGSupportsMacOSRangeAssets() {
         let sequoia = "oMLX-0.4.4-macos15-sequoia.dmg"
         let tahoeAndNext = "oMLX-0.4.4-macos26-27.dmg"
@@ -159,5 +167,30 @@ final class UpdateControllerPrefsTests: XCTestCase {
         ) as? [String: Any]
         XCTAssertEqual(saved?["autoNotify"] as? Bool, false)
         XCTAssertNil(saved?["autoDownload"])
+    }
+
+    /// The legacy `autoDownload` key was the old background download toggle.
+    /// A saved `false` keeps it off, and prefs without either key default to on.
+    func testBackgroundDownloadHonorsLegacyKeyAndDefaultsOn() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-prefs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let legacy = dir.appendingPathComponent("legacy.json")
+        try Data(
+            #"{"channel":"stable","autoCheck":true,"autoDownload":false}"#.utf8
+        ).write(to: legacy)
+        XCTAssertFalse(UpdateController(storeURL: legacy, currentVersion: "0.0.0").backgroundDownload)
+
+        let current = dir.appendingPathComponent("current.json")
+        try Data(
+            #"{"channel":"stable","autoCheck":true,"autoNotify":false}"#.utf8
+        ).write(to: current)
+        let controller = UpdateController(storeURL: current, currentVersion: "0.0.0")
+        XCTAssertTrue(controller.backgroundDownload)
+
+        controller.backgroundDownload = false
+        XCTAssertFalse(UpdateController(storeURL: current, currentVersion: "0.0.0").backgroundDownload)
     }
 }

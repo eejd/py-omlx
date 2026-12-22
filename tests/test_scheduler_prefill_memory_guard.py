@@ -15,10 +15,20 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import pytest
 
+from omlx import memory_monitor as mm
+from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.exceptions import PrefillMemoryExceededError
 from omlx.memory_monitor import MemoryMonitor
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+
+
+@pytest.fixture(autouse=True)
+def _no_bounded_sdpa_routes(monkeypatch):
+    # A route installed earlier in the worker would replace the unpriced fallback.
+    monkeypatch.setattr(mm, "_SDPA_TILED_PREFILL_HEAD_DIMS", {})
 
 
 class _ModelConfig:
@@ -91,6 +101,20 @@ def test_estimator_produces_nonzero_peak_after_init():
     assert scheduler.memory_monitor is not None
     peak = scheduler.memory_monitor.estimate_prefill_peak_bytes(65536, 2048)
     assert peak > 0
+
+
+def test_paused_request_hot_cache_blocks_stay_protected():
+    """A request paused for prefill eviction waits in the queue with its block
+    table. Releasing its prefix blocks would re-prefill it next turn (#4213)."""
+    scheduler = _make_scheduler()
+    scheduler.paged_cache_manager = SimpleNamespace(
+        blocks={7: SimpleNamespace(block_hash=b"prefix")}
+    )
+    req = _make_request(1024)
+    req.block_table = SimpleNamespace(block_ids=[7])
+    scheduler.waiting.append(req)
+
+    assert scheduler.get_active_hot_cache_block_hashes() == {b"prefix"}
 
 
 def test_preflight_positive_control_passes_normal_request():
@@ -442,10 +466,66 @@ def test_rejection_releases_block_aware_cache_when_present():
 
     scheduler._release_paged_cache_for_request("req-leak")
 
-    # When block_aware_cache is present it owns the cleanup chain
-    # (release_cache → paged_cache_manager.delete_block_table).
+    # When block_aware_cache is present, release_cache owns the cleanup.
     block_aware_cache.release_cache.assert_called_once_with("req-leak")
     paged_cache_manager.delete_block_table.assert_not_called()
+
+
+def test_rejection_after_cache_hit_releases_prefix_blocks(tmp_path):
+    """A rejected cache hit must not pin its prefix blocks (#4213).
+
+    fetch_cache records the hit only in the paged manager. A pinned block
+    keeps its hash after the hot-cache-only tier drops its payload, so the
+    next store deduplicates against it and each turn regains one block.
+    """
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    tokens = list(range(12))
+    keys = mx.ones((1, 1, 12, 1))
+    kv = [{"state": (keys, keys), "meta_state": (12,), "class_name": "KVCache"}]
+
+    def finish(request_id):
+        table = paged.get_block_table(request_id)
+        paged.release_for_eviction(table.block_ids)
+        cache.clear_request_entry(request_id)
+
+    def restored_tokens(request_id):
+        table, _ = cache.fetch_cache(request_id, tokens)
+        restored = table is not None and cache.reconstruct_cache(table) is not None
+        if table is not None and not restored:
+            paged.delete_block_table(request_id)
+        return table.num_tokens if restored else 0
+
+    try:
+        cache.store_cache("first", tokens, kv)
+        finish("first")
+        assert restored_tokens("rejected") == 12
+        scheduler._release_paged_cache_for_request("rejected")
+        blocks = paged.allocated_blocks.values()
+        assert all(b.ref_count == 0 for b in blocks if not b.is_null)
+
+        ssd.clear_hot_cache()
+        assert restored_tokens("reprefill") == 0
+        cache.store_cache("reprefill", tokens, kv)
+        finish("reprefill")
+        assert restored_tokens("next") == 12
+    finally:
+        ssd.close()
 
 
 def test_rejection_releases_paged_cache_when_no_prefix_cache():
@@ -534,6 +614,58 @@ def test_preflight_rejection_path_invokes_release_helper():
 
     release_spy.assert_any_call(req.request_id)
     assert req.request_id not in scheduler.requests
+
+
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.model.restore_cache = None
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    scheduler.batch_generator = MagicMock()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    keys = mx.ones((1, 1, 8, 1))
+    kv = [{"state": (keys, keys), "meta_state": (8,), "class_name": "KVCache"}]
+    req = _make_request(16)
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.running["first"] = _make_request(1)
+
+    try:
+        stored = cache.store_cache("stored", list(range(8)), kv)
+        prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
+        cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+        ):
+            scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
+    finally:
+        ssd.close()
 
 
 def test_vlm_preflight_rejects_oversize_request():
@@ -915,8 +1047,6 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
         "native_indexer_eligible",
         lambda **kwargs: True,
     )
-    monkeypatch.setattr(wsdpa, "_ENABLED", True)
-    monkeypatch.setattr(wsdpa, "_TOPK_ENABLED", True)
     monkeypatch.setattr(wsdpa, "_broken", False)
     monkeypatch.setattr(wsdpa, "_ready", False)
     monkeypatch.setattr(wsdpa, "_topk_ready", False)
@@ -996,6 +1126,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     old_peak = old_kv + (old_sdpa + old_chunk_kv) * 1.3
     assert old_peak / gib == pytest.approx(81.25, abs=0.02)
     assert current + old_peak > limit
+
+
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
 
 
 def test_preflight_charges_observed_max_transient():
@@ -1143,92 +1299,86 @@ def _attach_qwen4_profile(scheduler: Scheduler) -> None:
     )
 
 
-def test_qwen4_text_admission_uses_gathered_transient():
+def test_qwen4_admission_prices_the_gathered_route():
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     current = 147 * 1024**3
-    dense = scheduler._admission_estimate(
+    est = scheduler._admission_estimate(
         num_prompt_tokens=233_472,
         cached_tokens=0,
         current=current,
-        text_only=False,
     )
-    gathered = scheduler._admission_estimate(
-        num_prompt_tokens=233_472,
-        cached_tokens=0,
-        current=current,
-        text_only=True,
+    assert est is not None
+    assert est.kv_exact > 0
+    assert est.transient == int(
+        scheduler._admission_transient_bound(
+            est.floor_chunk, est.kv_len, gathered_core=True
+        )
     )
-    assert dense is not None and gathered is not None
-    assert gathered.kv_exact == dense.kv_exact
-    assert gathered.transient * 4 < dense.transient
-    assert scheduler._qwen4_text_gathered_pricing(True) is True
-    assert scheduler._qwen4_text_gathered_pricing(False) is False
 
 
-def test_qwen4_preflight_doors_use_gathered_for_text_only():
+def test_qwen4_pricing_tracks_execution_route():
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import (
+        QSAKVCache,
+        QSAQuantizedKVCache,
+    )
+
+    scheduler = _make_scheduler()
+    _attach_qwen4_profile(scheduler)
+    route = scheduler._qwen4_text_gathered_pricing
+
+    assert route(query_tokens=2048, cache_tokens=0) is False
+    assert route(query_tokens=2048, cache_tokens=2048) is True
+    assert route(query_tokens=15, cache_tokens=2048) is False
+    assert route(query_tokens=16, cache_tokens=2048) is True
+
+    assert route(
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAKVCache()]
+    ) is True
+    assert route(
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAQuantizedKVCache()]
+    ) is True
+
+
+def test_qwen4_preflight_doors_admit_at_the_gathered_price():
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     scheduler._prefill_memory_guard = True
     current = 147 * 1024**3
-    dense = scheduler._admission_estimate(
+    est = scheduler._admission_estimate(
         num_prompt_tokens=233_472,
         cached_tokens=0,
         current=current,
-        text_only=False,
     )
-    gathered = scheduler._admission_estimate(
-        num_prompt_tokens=233_472,
-        cached_tokens=0,
-        current=current,
-        text_only=True,
-    )
-    assert dense is not None and gathered is not None
-    cap = (dense.estimated + gathered.estimated) // 2
-    scheduler._memory_hard_limit_bytes = cap
+    assert est is not None
+    scheduler._memory_hard_limit_bytes = current + est.estimated
     scheduler._memory_abort_limit_bytes = 10**18
     with (
         patch("omlx.scheduler.mx.get_active_memory", return_value=current),
         patch("omlx.scheduler.get_phys_footprint", return_value=current),
     ):
-        with pytest.raises(PrefillMemoryExceededError):
-            scheduler.preflight_or_raise(
-                num_prompt_tokens=233_472, text_only=False
-            )
-        scheduler.preflight_or_raise(num_prompt_tokens=233_472, text_only=True)
+        scheduler.preflight_or_raise(num_prompt_tokens=233_472)
         assert (
-            scheduler.preflight_eviction_request(
-                num_prompt_tokens=233_472, text_only=True
-            )
+            scheduler.preflight_eviction_request(num_prompt_tokens=233_472)
             is None
         )
-        assert (
-            scheduler.preflight_eviction_request(
-                num_prompt_tokens=233_472, text_only=False
-            )
-            is not None
-        )
 
 
-def test_qwen4_image_request_preflight_stays_dense():
+def test_qwen4_image_request_preflight_admits_at_gathered_price():
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     scheduler._prefill_memory_guard = True
     current = 147 * 1024**3
-    dense = scheduler._admission_estimate(
+    est = scheduler._admission_estimate(
         num_prompt_tokens=233_472,
         cached_tokens=0,
         current=current,
-        text_only=False,
     )
-    gathered = scheduler._admission_estimate(
-        num_prompt_tokens=233_472,
-        cached_tokens=0,
-        current=current,
-        text_only=True,
-    )
-    assert dense is not None and gathered is not None
-    scheduler._memory_hard_limit_bytes = (dense.estimated + gathered.estimated) // 2
+    assert est is not None
+    scheduler._memory_hard_limit_bytes = current + est.estimated
     scheduler._memory_abort_limit_bytes = 10**18
     request = _make_request(233_472)
     request.vlm_inputs_embeds = object()
@@ -1237,4 +1387,67 @@ def test_qwen4_image_request_preflight_stays_dense():
         patch("omlx.scheduler.get_phys_footprint", return_value=current),
     ):
         rejection = scheduler._preflight_memory_check(request)
-    assert rejection is not None
+    assert rejection is None
+
+
+@pytest.mark.parametrize(
+    "hard,abort,usage,reclaimed,raises,reclaims",
+    [
+        (200, 300, 250, 250, False, 0),  # Dynamic hard limit is not the abort cap.
+        (400, 300, 300, 300, False, 0),  # At the physical cap is allowed.
+        (400, 300, 301, 300, False, 1),  # Reclaim restores the physical bound.
+        (400, 300, 301, 301, True, 1),
+        (200, 0, 201, 201, True, 1),  # Before propagation, use the hard limit.
+    ],
+)
+def test_post_prefill_guard_uses_stable_physical_cap(
+    hard, abort, usage, reclaimed, raises, reclaims
+):
+    scheduler = SimpleNamespace(
+        _memory_limit_bytes=100,
+        _memory_hard_limit_bytes=hard,
+        _memory_abort_limit_bytes=abort,
+        _prefill_speed_priority=False,
+        _current_usage_bytes=MagicMock(return_value=usage),
+        _reclaim_prefill_headroom=MagicMock(return_value=reclaimed),
+    )
+
+    def check():
+        Scheduler._check_post_prefill_memory(
+            scheduler,
+            request_id="row",
+            chunk_tokens=4,
+            processed_tokens=4,
+            total_tokens=8,
+            loop_label="test",
+        )
+
+    if raises:
+        with pytest.raises(RuntimeError, match="Memory limit exceeded.*after reclaim"):
+            check()
+    else:
+        check()
+    assert scheduler._reclaim_prefill_headroom.call_count == reclaims
+
+
+def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._prefill_headroom_safety = 1.0
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        est = scheduler._admission_estimate(
+            num_prompt_tokens=32768, cached_tokens=0, current=0
+        )
+        held = est.kv_exact
+        scheduler._memory_hot_cache_reserved_bytes = held
+        scheduler.config.hot_cache_budget = SimpleNamespace(
+            total_bytes=held, releasable_bytes=lambda protected: held
+        )
+        scheduler._memory_hard_limit_bytes = est.estimated - held
+        scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)

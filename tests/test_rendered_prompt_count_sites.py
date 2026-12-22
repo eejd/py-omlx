@@ -39,15 +39,37 @@ def _tokenizer():
     return tok
 
 
+def _batched_engine(tokenizer):
+    from omlx.engine.batched import BatchedEngine
+
+    engine = BatchedEngine(model_name="m")
+    engine._loaded = True
+    engine._model_settings = SimpleNamespace(specprefill_enabled=False)
+    engine._preprocess_messages = lambda messages: messages
+    engine._apply_chat_template = lambda msgs, *a, **k: RENDERED
+    engine._tokenizer = tokenizer
+    return engine
+
+
 def test_count_tokens_endpoint_counts_one_bos():
-    engine = SimpleNamespace(tokenizer=_tokenizer())
+    engine = _batched_engine(_tokenizer())
     request = TokenCountRequest(
         model="m", messages=[AnthropicMessage(role="user", content="hi")]
     )
     with (
         patch.object(server, "get_engine_for_model", AsyncMock(return_value=engine)),
         patch.object(server, "_raise_if_llm_lease_abort_requested", AsyncMock()),
-        patch.object(server, "_server_state", SimpleNamespace(oq_manager=None)),
+        patch.object(
+            server,
+            "_server_state",
+            server.ServerState(
+                oq_manager=None,
+                engine_pool=MagicMock(
+                    get_entry=MagicMock(return_value=None),
+                    resolve_model_id=MagicMock(side_effect=lambda m, *a, **k: m),
+                ),
+            ),
+        ),
     ):
         response = asyncio.run(server.count_anthropic_tokens(request, _=True))
     assert response.input_tokens == 3  # BOS, hello, world (default encode gives 4)

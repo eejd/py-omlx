@@ -13,8 +13,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
+from mlx_lm.models import qwen3_5 as lm_q35
+from mlx_vlm.models import qwen3_5 as vlm_q35
+from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
 
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
 
 
@@ -93,13 +99,12 @@ def test_load_vlm_mtp_drafter_accepts_unified_assistant():
 
 
 def test_load_vlm_mtp_drafter_rejects_dflash_kind():
-    """A drafter that resolves to non-mtp kind is rejected (None + warn)."""
     fake_model = _fake_drafter_model("qwen3_dflash")
-    with patch.object(
-        vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")
+    with (
+        patch.object(vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")),
+        pytest.raises(ValueError, match="is a dflash drafter"),
     ):
-        result = vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
-    assert result is None
+        vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
 
 
 def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
@@ -110,17 +115,6 @@ def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
     assert isinstance(drafter, vlm_mtp.VLMMTPDrafter)
     assert drafter.draft_kind == "mtp"
     assert drafter.model is fake_model
-
-
-def test_load_vlm_mtp_drafter_swallows_load_exception():
-    """Load failures are logged and converted to None — never raised."""
-    with patch.object(
-        vlm_mtp,
-        "_vlm_load_drafter",
-        side_effect=RuntimeError("HF repo not found"),
-    ):
-        result = vlm_mtp.load_vlm_mtp_drafter("not-a-real-drafter")
-    assert result is None
 
 
 def test_run_vlm_mtp_decode_single_request_dispatches_to_mtp_rounds():
@@ -631,14 +625,10 @@ def test_dense_vlm_runtime_return_hidden_uses_language_model_output_contract():
         ("mlx_vlm.models.cache", "BatchQuantizedKVCache"),
     ],
 )
-def test_batch_cache_finalize_refreshes_identity_cached_padding(module_name, cache_name):
+def test_qwen_decode_mask_follows_in_place_finalize_padding(module_name, cache_name):
     import importlib
 
     from mlx_vlm.models.qwen3_5 import language as q35_lang
-
-    from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
-
-    qwen35_vlm_runtime._patch_batch_cache_padding_identity()
 
     cache_class = getattr(importlib.import_module(module_name), cache_name)
     kwargs = {"max_size": 32} if cache_name == "BatchRotatingKVCache" else {}
@@ -655,13 +645,68 @@ def test_batch_cache_finalize_refreshes_identity_cached_padding(module_name, cac
     assert q35_lang._create_qwen3_5_attention_mask(mx.zeros((2, 1, 4)), cache)
     assert cache._qwen3_5_decode_left_padding == [2, 3]
 
-    padding = cache.left_padding
-    padding_info = cache._qwen3_5_left_padding_info
-    cache.prepare(lengths=[1, 1], right_padding=[0, 0])
-    cache.finalize()
-    assert cache.left_padding is padding
-    assert q35_lang._qwen3_5_left_padding_info(cache) == ((2, 3), 3)
-    assert cache._qwen3_5_left_padding_info is padding_info
+
+@pytest.mark.parametrize(
+    "left_padding,lengths,expected",
+    [
+        ([0, 0], [0, 3], [[False, False, False], [True, True, True]]),
+        ([1, 0], [2, 3], [[False, True, False], [True, True, True]]),
+        ([1, 0], [7, 7], [[False, True, True], [True, True, True]]),
+        (None, [1, 3], [[True, False, False], [True, True, True]]),
+        ([0, 0], [3, 7], None),
+        ([0, 0], None, None),
+    ],
+)
+def test_qwen_ssm_mask_preserves_padding_bounds(left_padding, lengths, expected):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language
+
+    from omlx.patches.qwen35_ssm_mask import apply_qwen35_ssm_mask_patch
+
+    apply_qwen35_ssm_mask_patch()
+    cache = ArraysCache(2, left_padding=left_padding)
+    if lengths is not None:
+        cache.prepare(lengths=lengths)
+    mask = language._create_qwen3_5_ssm_mask(mx.zeros((2, 3, 4)), cache)
+    assert (None if mask is None else mask.tolist()) == expected
+
+
+@pytest.mark.parametrize("chunk_size", [3, 7])
+def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language
+    from mlx_vlm.models.qwen3_5.config import TextConfig
+
+    from omlx.patches.qwen35_ssm_mask import apply_qwen35_ssm_mask_patch
+
+    from test_mtp_prompt_priming import TINY_CONFIG
+
+    apply_qwen35_ssm_mask_patch()
+    mx.random.seed(173)
+    config = TextConfig.from_dict(
+        dict(TINY_CONFIG, linear_key_head_dim=128, linear_value_head_dim=128)
+    )
+    layer = language.Qwen3_5GatedDeltaNet(config)
+    layer.eval()
+    inputs = mx.random.normal((2, 7, config.hidden_size))
+    references = []
+    for row, length in enumerate([3, 7]):
+        reference = ArraysCache(2)
+        mx.eval(layer(inputs[row : row + 1, :length], cache=reference))
+        references.append(reference)
+
+    cache = ArraysCache.merge([ArraysCache(2), ArraysCache(2)])
+    cache.prepare(lengths=[3, 7])
+    for start in range(0, 7, chunk_size):
+        chunk = inputs[:, start : start + chunk_size]
+        mask = language._create_qwen3_5_ssm_mask(chunk, cache)
+        mx.eval(layer(chunk, mask=mask, cache=cache))
+
+    for row, reference in enumerate(references):
+        for state in range(2):
+            assert mx.allclose(
+                cache[state][row : row + 1], reference[state], atol=1e-6, rtol=1e-5
+            ).item()
 
 
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():
@@ -853,6 +898,109 @@ def test_moe_vlm_sanitize_stacks_per_expert_backbone_quantized(monkeypatch):
     assert not any(f"{pfx}.experts." in k for k in result)
 
 
+@pytest.mark.parametrize("runtime", [False, True], ids=["model", "runtime"])
+def test_moe_vlm_sanitize_stacks_mtp_experts_beyond_backbone_count(
+    monkeypatch, runtime
+):
+    from omlx.patches.mlx_vlm_mtp import qwen35_moe_vlm_model, qwen35_moe_vlm_runtime
+    from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe
+
+    if runtime:
+
+        class FakeModel:
+            pass
+
+        qwen35_moe_vlm_runtime._patch_vlm_outer_model_sanitize(
+            SimpleNamespace(Model=FakeModel)
+        )
+        sanitize = FakeModel.sanitize
+    else:
+        monkeypatch.setattr(qwen35_moe_vlm_model, "_APPLIED", False)
+        if hasattr(qwen3_5_moe.Model, "_omlx_mtp_vlm_patched"):
+            monkeypatch.delattr(qwen3_5_moe.Model, "_omlx_mtp_vlm_patched")
+        assert qwen35_moe_vlm_model.apply() is True
+        sanitize = qwen3_5_moe.Model.sanitize
+
+    weights = {
+        f"mtp.layers.0.mlp.experts.{e}.{proj}.weight": mx.zeros((8, 4))
+        for e in range(4)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+
+    result = sanitize(_per_expert_vlm_self(num_experts=2), weights)
+
+    pfx = "language_model.mtp.layers.0.mlp"
+    assert result[f"{pfx}.switch_mlp.gate_proj.weight"].shape[0] == 4
+    assert not any(".experts." in k for k in result)
+
+
+def test_qwen35_moe_mtp_head_uses_mtp_expert_counts():
+    from mlx_lm.models import qwen3_5 as lm_q35
+    from mlx_vlm.models.qwen3_5_moe import config as vlm_config
+    from mlx_vlm.models.qwen3_5_moe import language as vlm_lang
+
+    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+    from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
+
+    apply_mlx_lm_mtp_patch()
+    apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
+    text = {
+        "model_type": "qwen3_5_moe_text",
+        "hidden_size": 32,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "linear_num_value_heads": 4,
+        "linear_num_key_heads": 2,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "max_position_embeddings": 256,
+        "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "num_experts": 2,
+        "num_experts_per_tok": 1,
+        "mtp_num_hidden_layers": 1,
+        "mtp_num_experts": 4,
+        "mtp_num_experts_per_tok": 3,
+    }
+
+    for args, layer_cls in (
+        (lm_q35.TextModelArgs.from_dict(text), lm_q35.MTPDecoderLayer),
+        (vlm_config.TextConfig.from_dict(text), vlm_lang.MTPDecoderLayer),
+    ):
+        mlp = layer_cls(args).mlp
+        assert (mlp.num_experts, mlp.top_k) == (4, 3)
+        assert (args.num_experts, args.num_experts_per_tok) == (2, 1)
+
+
+def test_mtp_load_weights_wrappers_dispatch_to_later_module_hooks(monkeypatch):
+    apply_mlx_lm_mtp_patch()
+    apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
+
+    seen: list[tuple[type, bool]] = []
+
+    def spy_load_weights(self, weights, strict=True):
+        seen.append((type(self), strict))
+        return self
+
+    monkeypatch.setattr(nn.Module, "load_weights", spy_load_weights)
+
+    for model_cls in (lm_q35.Model, vlm_q35.Model, vlm_q35_moe.Model):
+        instance = model_cls.__new__(model_cls)
+        nn.Module.__init__(instance)
+        assert instance.load_weights([], strict=False) is instance
+
+    assert seen == [
+        (lm_q35.Model, False),
+        (vlm_q35.Model, False),
+        (vlm_q35_moe.Model, False),
+    ]
+
+
 def test_moe_vlm_sanitize_stacks_per_expert_mtp_quantized(monkeypatch):
     """A per-expert *quantized* MTP head also carries .scales/.biases.
     The model-level VLM sanitize path must keep parity with the runtime
@@ -908,6 +1056,41 @@ def test_moe_vlm_runtime_sanitize_stacks_per_expert_backbone():
     assert result[f"{pfx}.switch_mlp.gate_proj.weight"].shape == (2, 8, 4)
     assert result[f"{pfx}.switch_mlp.up_proj.weight"].shape == (2, 8, 4)
     assert result[f"{pfx}.switch_mlp.down_proj.weight"].shape == (2, 4, 8)
+    assert not any(f"{pfx}.experts." in k for k in result)
+
+
+def test_moe_vlm_runtime_sanitize_stacks_nvfp4_global_scales():
+    """mlx-vlm keeps ModelOpt NVFP4 global scales as separate keys; per-expert
+    ones must be stacked with the weights or strict load_weights fails."""
+    from mlx_vlm.quantization.checkpoint import transform_quantized_weights
+
+    from omlx.patches.mlx_vlm_mtp import qwen35_moe_vlm_runtime
+
+    class FakeModel:
+        pass
+
+    qwen35_moe_vlm_runtime._patch_vlm_outer_model_sanitize(
+        SimpleNamespace(Model=FakeModel)
+    )
+
+    pfx_in = "model.language_model.layers.0.mlp"
+    weights = {}
+    for e in range(2):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = f"{pfx_in}.experts.{e}.{proj}"
+            weights[f"{key}.weight"] = mx.zeros((32, 32), dtype=mx.uint8)
+            weights[f"{key}.weight_scale"] = mx.zeros((32, 4), dtype=mx.uint8)
+            weights[f"{key}.weight_scale_2"] = mx.array(0.5, dtype=mx.float32)
+            weights[f"{key}.input_scale"] = mx.array(1.0, dtype=mx.float32)
+    weights, _ = transform_quantized_weights(
+        weights, {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"}
+    )
+
+    result = FakeModel.sanitize(_per_expert_vlm_self(), weights)
+
+    pfx = "language_model.model.layers.0.mlp"
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        assert result[f"{pfx}.switch_mlp.{proj}.weight_scale_2"].shape == (2,)
     assert not any(f"{pfx}.experts." in k for k in result)
 
 
@@ -973,32 +1156,27 @@ class TestCallBackbone:
         assert result[2] is gdn
 
 
-def test_qwen_external_round_clears_before_replay_and_commits_before_yield(monkeypatch):
-    from mlx_vlm.speculative.mtp import _MTPVerifyResult
-
+def test_qwen_external_round_drains_the_engine_stream_before_replay(monkeypatch):
     events = []
     draft = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_mtp"),
         accept_verified_tokens=lambda: events.append("replay"),
     )
-    monkeypatch.setattr(
-        vlm_mtp, "_sync_and_clear_cache", lambda stream: events.append("clear")
-    )
+    engine_stream = mx.new_stream(mx.gpu)
+
+    def clear(stream):
+        # The helper drains this stream and the default one.
+        assert stream == engine_stream
+        assert mx.default_stream(mx.gpu) != engine_stream
+        events.append("clear")
+
+    monkeypatch.setattr(vlm_mtp, "_sync_and_clear_cache", clear)
     monkeypatch.setattr(vlm_mtp, "_buffer_mtp_target_cache", lambda *args: None)
-    with mx.stream(vlm_mtp._vlm_generation_stream):
-        expected_stream = mx.default_stream(mx.gpu)
-
-    def commit(*args):
-        assert mx.default_stream(mx.gpu) == expected_stream
-        events.append("commit")
-
-    monkeypatch.setattr(_MTPVerifyResult, "commit", commit)
 
     def rounds(target, drafter, *args, **kwargs):
         try:
-            drafter.accept_verified_tokens()
-            result = _MTPVerifyResult(hidden=None, shared_kv_states={})
-            result.commit(None, [], 2, 3)
+            with mx.stream(vlm_mtp._vlm_generation_stream):
+                drafter.accept_verified_tokens()
             yield 11, None
             yield 12, None
         finally:
@@ -1015,11 +1193,48 @@ def test_qwen_external_round_clears_before_replay_and_commits_before_yield(monke
         max_tokens=4,
         sampler=lambda x: x,
     )
-    assert next(gen) == 7
-    assert events == []
-    assert next(gen) == 11
-    assert events == ["clear", "replay", "commit"]
-    assert next(gen) == 12
-    assert events == ["clear", "replay", "commit"]
-    gen.close()
+    with mx.stream(engine_stream):
+        assert next(gen) == 7
+        assert events == []
+        assert next(gen) == 11
+        assert events == ["clear", "replay"]
+        assert next(gen) == 12
+        assert events == ["clear", "replay"]
+        gen.close()
     assert events[-1] == "closed"
+
+
+@pytest.mark.parametrize("kept", [0, 1, 4])
+def test_buffered_rotating_cache_rolls_back_by_trimming(kept):
+    from mlx_vlm.models.cache import BufferedRotatingKVCache
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    from omlx.patches.mlx_vlm_mtp import apply_external_mtp_runtime_patch
+
+    apply_external_mtp_runtime_patch()
+    rows = mx.arange(40, dtype=mx.float32).reshape(1, 1, 40, 1)
+
+    def filled(count):
+        cache = BufferedRotatingKVCache(max_size=8, buffer_size=4)
+        for start in range(0, count, 3):
+            block = rows[:, :, start : min(start + 3, count)]
+            cache.update_and_fetch(block, block)
+        return cache
+
+    cache = filled(30)
+    transaction = start_speculative_cache([cache], 4)
+    assert not transaction._rotating
+    cache.update_and_fetch(rows[:, :, 30:34], rows[:, :, 30:34])
+    if kept:
+        transaction.commit([kept])
+    else:
+        transaction.abort()
+    assert not cache.is_speculating
+    assert cache.offset == 30 + kept
+    expected = rows[:, :, 30 + kept - 7 : 30 + kept]
+    assert mx.array_equal(cache.state[0][:, :, -7:], expected).item()
+    # A ring with kept rows still takes mlx-vlm's replay transaction.
+    ring = BufferedRotatingKVCache(max_size=8, keep=2)
+    ring_transaction = start_speculative_cache([ring], 4)
+    assert ring_transaction._rotating
+    ring_transaction.abort()

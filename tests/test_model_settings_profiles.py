@@ -15,6 +15,54 @@ def mgr(tmp_path):
 
 
 class TestProfilesCRUD:
+
+
+    @pytest.mark.parametrize("bits", [4, 8])
+    def test_legacy_turboquant_profile_keeps_turboquant_over_affine_base(
+        self, tmp_path, bits
+    ):
+        profiles_file = tmp_path / "model_profiles.json"
+        legacy = {
+            "name": "legacy",
+            "display_name": "Legacy TurboQuant",
+            "api_name": "legacy",
+            "created_at": "2026-06-01T00:00:00+00:00",
+            "updated_at": "2026-06-01T00:00:00+00:00",
+            "settings": {"turboquant_kv_enabled": True, "turboquant_kv_bits": bits},
+            "expose_as_model": True,
+        }
+        profiles_file.write_text(
+            json.dumps({"version": 1, "profiles": {"m": {"legacy": legacy}}})
+        )
+        manager = ModelSettingsManager(tmp_path)
+        persisted = json.loads(profiles_file.read_text())["profiles"]["m"]["legacy"]
+        assert persisted["settings"]["turboquant_kv_scheme"] == "turboquant"
+        manager.set_settings(
+            "m",
+            ModelSettings(
+                turboquant_kv_enabled=True,
+                turboquant_kv_scheme="affine4",
+                turboquant_kv_bits=4,
+            ),
+        )
+        _, exposed = manager.get_exposed_profile_runtime_settings_for_request(
+            "m:legacy"
+        )
+        applied = manager.apply_profile("m", "legacy")
+        for settings in (exposed, applied):
+            assert settings.turboquant_kv_scheme == "turboquant"
+            assert settings.turboquant_kv_bits == bits
+
+    def test_partial_profile_validates_against_base_settings(self, mgr):
+        mgr.save_profile("m", "bits", "Bits", None, {"turboquant_kv_bits": 3})
+        mgr.set_settings("m", ModelSettings(turboquant_kv_scheme="affine4"))
+        with pytest.raises(ValueError, match="affine4 requires"):
+            mgr.apply_profile("m", "bits")
+        assert mgr.get_settings("m").turboquant_kv_scheme == "affine4"
+        assert mgr.get_settings("m").turboquant_kv_bits == 4
+        with pytest.raises(ValueError, match="affine4 requires"):
+            mgr.save_profile("m", "bad", "Bad", None, {"turboquant_kv_bits": 3})
+
     def test_list_profiles_empty_by_default(self, mgr):
         assert mgr.list_profiles("model-a") == []
 
@@ -295,17 +343,23 @@ class TestApplyProfile:
         mgr.apply_profile("m", "p")
         assert mgr.get_settings("m").turboquant_kv_enabled is True
 
-    def test_apply_with_mtp_toggle_owns_the_fixed_depth(self, mgr):
-        mgr.set_settings("m", ModelSettings(mtp_enabled=True, mtp_fixed_depth=4))
+    def test_apply_with_mtp_toggle_owns_the_depth(self, mgr):
+        mgr.set_settings(
+            "m",
+            ModelSettings(
+                mtp_enabled=True, mtp_adaptive_max_depth=6, mtp_fixed_depth=4
+            ),
+        )
         mgr.save_profile("m", "chip", "Chip", None, {"temperature": 0.5})
         mgr.apply_profile("m", "chip")
-        assert mgr.get_settings("m").mtp_fixed_depth == 4
+        s = mgr.get_settings("m")
+        assert (s.mtp_adaptive_max_depth, s.mtp_fixed_depth) == (6, 4)
 
         mgr.save_profile("m", "adaptive", "Adaptive", None, {"mtp_enabled": True})
         mgr.apply_profile("m", "adaptive")
         s = mgr.get_settings("m")
         assert s.mtp_enabled is True
-        assert s.mtp_fixed_depth is None
+        assert (s.mtp_adaptive_max_depth, s.mtp_fixed_depth) == (None, None)
 
     def test_apply_resolves_vlm_mtp_processor_conflict(self, tmp_path):
         manager = ModelSettingsManager(tmp_path)
@@ -335,6 +389,23 @@ class TestApplyProfile:
         assert persisted.presence_penalty == 1.5
         assert persisted.vlm_mtp_enabled is False
         assert persisted.active_profile_name == "penalty"
+
+    def test_sampling_only_profile_inherits_affine_engine_settings(self, mgr):
+        mgr.set_settings(
+            "m",
+            ModelSettings(
+                turboquant_kv_enabled=True,
+                turboquant_kv_scheme="affine8",
+                turboquant_kv_bits=8,
+            ),
+        )
+        mgr.save_profile("m", "sampling", "Sampling", None, {"temperature": 0.2})
+
+        applied = mgr.apply_profile("m", "sampling")
+
+        assert applied.turboquant_kv_enabled is True
+        assert applied.turboquant_kv_scheme == "affine8"
+        assert applied.turboquant_kv_bits == 8
 
     def test_apply_tolerates_legacy_empty_string_values(self, tmp_path):
         profiles_file = tmp_path / "model_profiles.json"
@@ -447,7 +518,7 @@ class TestProfileFieldFiltering:
 class TestTemplatesCRUD:
     def test_list_templates_empty_by_default(self, mgr):
         # Shipped builtins were retired in favor of the client-side preset
-        # bundle (`omlx/admin/static/omlx_preset.json`); the server's
+        # bundle (`omlx_web/static/omlx_preset.json`); the server's
         # /api/profile-templates surface now exposes user templates only.
         assert mgr.list_templates() == []
 
@@ -510,7 +581,7 @@ class TestTemplatesCRUD:
 class TestTemplatesPersistence:
     """The on-disk template file holds only user-created entries. Built-in
     seed templates were retired in favor of the client-side preset bundle
-    (`omlx/admin/static/omlx_preset.json`); /api/profile-templates is now a
+    (`omlx_web/static/omlx_preset.json`); /api/profile-templates is now a
     pure user-store surface."""
 
     def test_no_file_created_when_empty(self, tmp_path):
@@ -899,8 +970,15 @@ def _write_legacy_profile_storage(tmp_path):
     return documents
 
 
-def test_startup_repairs_only_missing_references_with_exact_backups(tmp_path):
+@pytest.mark.parametrize("settings_version", [1, 2])
+def test_startup_repairs_only_missing_references_with_exact_backups(
+    tmp_path, settings_version
+):
     expected = _write_legacy_profile_storage(tmp_path)
+    expected["model_settings.json"]["version"] = settings_version
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(expected["model_settings.json"])
+    )
     originals = {name: (tmp_path / name).read_bytes() for name in expected}
     mgr = ModelSettingsManager(tmp_path)
     expected["model_profiles.json"]["profiles"]["m"]["orphan"]["source_template"] = None

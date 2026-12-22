@@ -50,6 +50,7 @@ def describe_ceiling_binding(
     fmt: Callable[[int], str],
     tail: Optional[Union[str, list[str]]] = None,
     metal_cap_raw: int = 0,
+    hot_cache: int = 0,
 ) -> tuple[str, str]:
     """Name the binding component ceiling and the remedy that actually moves it.
 
@@ -73,6 +74,8 @@ def describe_ceiling_binding(
     ("reduce context length" for prefill, "use a smaller model" for a load).
     ``metal_cap`` is compared in total-usage units; ``metal_cap_raw`` is the
     kernel Metal cap named in the advice (defaults to ``metal_cap``).
+    ``hot_cache`` is the hot-cache reservation for a ``current`` that
+    excludes the hot cache, as scheduler usage does.
     """
     components = {
         name: value
@@ -104,10 +107,10 @@ def describe_ceiling_binding(
             f"(currently pinned at {fmt(dynamic)})"
         )
     elif "dynamic" in binding and static and static > dynamic:
-        headroom = max(0, dynamic - current)
         remedies.append(
-            f"close other apps to free RAM (static cap is {fmt(static)} but "
-            f"only {fmt(headroom)} is reclaimable right now)"
+            f"close other apps to free RAM (macOS and other apps leave oMLX "
+            f"{fmt(dynamic)} of the {fmt(static)} static cap, and oMLX itself "
+            f"uses {fmt(current + hot_cache)} of that)"
         )
         remedies.append(f"raise memory_guard_tier ({MEMORY_GUARD_TIER_LADDER})")
     elif "metal_cap" in binding:
@@ -473,14 +476,14 @@ class PrefillMemoryExceededError(OMLXMemoryError):
 
 class PrefillMemoryAbortedError(PrefillMemoryExceededError):
     """
-    An admitted request was aborted mid-prefill by the memory enforcer.
+    An admitted request was aborted by the memory enforcer.
 
     The pre-flight guard let this request in, but process usage crossed the
-    hard watermark while it was prefilling, so the enforcer aborted it to
-    keep the server alive. Subclassing PrefillMemoryExceededError is what
-    routes this to the same HTTP 400 mapping and the JSON keepalive body;
-    the separate type only exists so the wording can say "aborted
-    mid-prefill" instead of "rejected this prompt".
+    hard watermark while it was prefilling or generating, so the enforcer
+    aborted it to keep the server alive. Subclassing PrefillMemoryExceededError
+    is what routes this to the same HTTP 400 mapping and the JSON keepalive
+    body; the separate type only exists so the wording can say "aborted"
+    instead of "rejected this prompt".
     """
 
 
@@ -637,3 +640,20 @@ def is_cache_corruption_error(error: Exception) -> bool:
     """
     error_str = str(error)
     return any(pattern in error_str for pattern in CACHE_CORRUPTION_PATTERNS)
+
+
+def is_metal_out_of_memory(exc: BaseException | None) -> bool:
+    """True when *exc* or an exception in its cause chain is a Metal OOM."""
+    # Track visited exceptions: a cause chain can loop (an exception raised
+    # ``from`` itself), and this runs on the event loop during a failed load.
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        text = str(exc)
+        if (
+            "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
+            or "Insufficient Memory" in text
+        ):
+            return True
+        exc = exc.__cause__
+    return False

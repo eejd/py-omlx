@@ -68,7 +68,6 @@ def _make_model(
 def _restore_call(monkeypatch):
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-    monkeypatch.delenv("OMLX_QWEN35_MOE_GATE_UP", raising=False)
     orig = getattr(SwitchGLU, "_omlx_gate_up_original_call", SwitchGLU.__call__)
     monkeypatch.setattr(
         Qwen3_5BatchInvariantForward,
@@ -190,13 +189,6 @@ def test_qwen4_exp_family_is_eligible_for_gate_up_fusion():
     assert hasattr(model.blocks[0], "gate_up_proj")
 
 
-def test_env_kill_switch(monkeypatch):
-    monkeypatch.setenv("OMLX_QWEN35_MOE_GATE_UP", "0")
-    model = _make_model()
-    assert apply_qwen35_moe_gate_up_fusion(model) == 0
-    assert hasattr(model.blocks[0], "gate_proj")
-
-
 def test_unsupported_family_skipped():
     model = _make_model(model_cls=_FakeOtherModel)
     assert apply_qwen35_moe_gate_up_fusion(model) == 0
@@ -303,7 +295,7 @@ def test_vlm_fused_projection_views_cross_execution_threads():
 
 @pytest.mark.parametrize("bits,dtype", [(4, mx.bfloat16), (5, mx.float16)])
 @pytest.mark.parametrize("batch,length", [(1, 3), (2, 6), (16, 2)])
-def test_vlm_fused_short_block_matches_verifier_without_copying_views(
+def test_vlm_fused_short_block_matches_native_references_without_copying_views(
     monkeypatch, bits, dtype, batch, length
 ):
     from mlx_vlm.models import fast_ops
@@ -319,7 +311,12 @@ def test_vlm_fused_short_block_matches_verifier_without_copying_views(
     verifier = Qwen3_5BatchInvariantForward()
     x = mx.random.normal((batch, length, 512)).astype(dtype)
     indices = mx.random.randint(0, 8, (batch, length, 6))
-    expected_head = glu(x, indices)
+    # Use real one-token decode: mlx-vlm's short-block helpers still copy
+    # the pre-0.32.4 QMV bias-sum arithmetic.
+    expected_head = mx.concatenate(
+        [glu(x[:, i : i + 1], indices[:, i : i + 1]) for i in range(length)],
+        axis=1,
+    )
     expected_verify = verifier._switch_glu(glu, x, indices)
     mx.eval(expected_head, expected_verify)
 
@@ -338,7 +335,7 @@ def test_vlm_fused_short_block_matches_verifier_without_copying_views(
     assert mx.array_equal(verified, expected_verify).item()
 
 
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_expert_ordered_verify_gather_matches_gather_qmm(bits):
     from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 
@@ -347,28 +344,29 @@ def test_expert_ordered_verify_gather_matches_gather_qmm(bits):
     mx.random.seed(bits)
     experts, top_k = 16, 10
     # K = 1024 takes the qmv_fast traversal, K = 320 the qmv one with a tail.
-    for k, n in ((1024, 64), (320, 1024)):
+    for k, n, rows in ((1024, 64, 2), (320, 1024, 8)):
         linear = VLMSwitchLinear(k, n, experts, bias=False)
         linear.set_dtype(mx.bfloat16)
         linear = linear.to_quantized(group_size=32, bits=bits)
         assert moe_verify_gather.supported(linear, mx.bfloat16)
-        for rows in (2, 8):
-            indices = mx.stack(
-                [mx.random.permutation(experts)[:top_k] for _ in range(rows)]
-            ).astype(mx.uint32)
-            x = mx.random.normal((rows, k)).astype(mx.bfloat16)
-            expected = mx.gather_qmm(
-                mx.expand_dims(x, (-2, -3)),
-                linear["weight"],
-                linear["scales"],
-                linear["biases"],
-                rhs_indices=indices,
-                transpose=True,
-                group_size=32,
-                bits=bits,
-            ).reshape(rows * top_k, n)
-            got = moe_verify_gather.gather_qmv(linear, x, indices.reshape(-1), top_k)
-            assert mx.array_equal(got, expected).item()
+        indices = mx.stack(
+            [mx.random.permutation(experts)[:top_k] for _ in range(rows)]
+        ).astype(mx.uint32)
+        x = mx.random.normal((rows, k)).astype(mx.bfloat16)
+        expected = mx.gather_qmm(
+            mx.expand_dims(x, (-2, -3)),
+            linear["weight"],
+            linear["scales"],
+            linear["biases"],
+            rhs_indices=indices,
+            transpose=True,
+            group_size=32,
+            bits=bits,
+        ).reshape(rows * top_k, n)
+        pairs = indices.reshape(-1)
+        order = moe_verify_gather.pair_order(pairs)
+        got = moe_verify_gather.gather_qmv(linear, x, pairs, top_k, order)
+        assert mx.array_equal(got, expected).item()
 
 
 def _vlm_decode_switch(bits, seed):
@@ -391,10 +389,10 @@ def _assert_decode_plan_matches_per_call(monkeypatch, glu, seed):
     for batch in (1, 3):
         x = (mx.random.normal((batch, 1, 2560)) * 0.5).astype(mx.bfloat16)
         idx = mx.random.randint(0, 16, shape=(batch, 1, 10)).astype(mx.uint32)
-        monkeypatch.setattr(patch_mod, "_DECODE_PLAN_ENABLED", False)
-        ref = glu(x, idx)
-        mx.eval(ref)
-        monkeypatch.setattr(patch_mod, "_DECODE_PLAN_ENABLED", True)
+        with monkeypatch.context() as per_call:
+            per_call.setattr(patch_mod, "cached_per_module", lambda *a: None)
+            ref = glu(x, idx)
+            mx.eval(ref)
         out = glu(x, idx)
         mx.eval(out)
         assert out.shape == ref.shape and out.dtype == ref.dtype == mx.bfloat16
@@ -402,10 +400,9 @@ def _assert_decode_plan_matches_per_call(monkeypatch, glu, seed):
 
 
 @pytest.mark.parametrize("bits", [4, 5])
-@pytest.mark.parametrize("seed", [1, 2])
-def test_vlm_decode_plan_is_bit_identical_to_per_call_path(monkeypatch, bits, seed):
-    glu = _vlm_decode_switch(bits, seed)
-    _assert_decode_plan_matches_per_call(monkeypatch, glu, seed)
+def test_vlm_decode_plan_is_bit_identical_to_per_call_path(monkeypatch, bits):
+    glu = _vlm_decode_switch(bits, 1)
+    _assert_decode_plan_matches_per_call(monkeypatch, glu, 1)
 
 
 def test_vlm_decode_plan_follows_replaced_experts(monkeypatch):

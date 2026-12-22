@@ -32,12 +32,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import struct
 import threading
 import time
-from collections import namedtuple
+from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -50,7 +51,25 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
+from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
+from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..custom_kernels.quant_matmul import fast as quant_fast
+from ..model_settings import is_qwen4_exp_model_type
+from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
+from .mistral_large5.config import TextConfig
+from .mistral_large5.gdp import MistralGDPAttention
+from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
+from .mistral_large5.moe import (
+    SwitchClampedReLU2MLP,
+    _can_fuse_relu2,
+    _can_sum_routes,
+    _combine_experts,
+    _sort_experts,
+    clamped_relu2,
+)
+from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
+from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +104,8 @@ def _minimum_experts(model_dir):
         return 8
     config = json.loads(path.read_text())
     text = config.get("text_config", config)
+    if config.get("model_type") == "mistral_large5":
+        return max(8, text.get("num_experts_per_tok", TextConfig.num_experts_per_tok))
     return max(
         8,
         *(
@@ -112,22 +133,38 @@ class CheckpointExpertStore:
     """
 
     def __init__(self, model_path: str | Path):
+        self._staging = None
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
-        for shard in sorted(model_path.glob("*.safetensors")):
+        shards = sorted(model_path.glob("*.safetensors"))
+        index = model_path / "model.safetensors.index.json"
+        if index.exists():
+            names = set(json.loads(index.read_text())["weight_map"].values())
+            paths = {model_path / name for name in names}
+            shards = [shard for shard in shards if shard in paths]
+        for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(header_len))
             data_base = 8 + header_len
+            data_size = shard.stat().st_size - data_base
             for name, spec in header.items():
                 if name == "__metadata__":
                     continue
+                start, end = spec["data_offsets"]
+                dtype = spec["dtype"]
+                if not 0 <= start <= end <= data_size:
+                    raise ValueError(f"Invalid tensor byte range: {name}")
+                if dtype in _DTYPES:
+                    itemsize = np.dtype(_DTYPES[dtype][0]).itemsize
+                    if end - start != itemsize * math.prod(spec["shape"]):
+                        raise ValueError(f"Invalid tensor byte length: {name}")
                 self._specs[name] = (
                     shard,
-                    spec["dtype"],
+                    dtype,
                     tuple(spec["shape"]),
-                    data_base + spec["data_offsets"][0],
+                    data_base + start,
                 )
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
@@ -169,13 +206,13 @@ class CheckpointExpertStore:
     def plan_expert(self, name: str, expert: int) -> _ReadPlan:
         """Plan one expert's slab of a stacked ``[num_experts, ...]`` tensor."""
         _, _, shape, _ = self._specs[name]
-        slab = int(np.prod(shape[1:]))
+        slab = math.prod(shape[1:])
         return self._plan(name, expert * slab, slab, shape[1:])
 
     def plan_tensor(self, name: str) -> _ReadPlan:
         """Plan a whole tensor (per-expert checkpoint layouts)."""
         _, _, shape, _ = self._specs[name]
-        return self._plan(name, 0, int(np.prod(shape)), shape)
+        return self._plan(name, 0, math.prod(shape), shape)
 
     @staticmethod
     def read(plan: _ReadPlan) -> bytes:
@@ -224,6 +261,9 @@ class _GLUStoreView:
         self._prefix = prefix  # stacked: the GLU path; per-expert: its parent
         self._per_expert = per_expert
 
+    def reader(self):
+        return self._store, _io_pool(), _io_batch()
+
     def _name(self, proj: str, field: str, expert: int) -> str:
         if self._per_expert:
             return f"{self._prefix}.experts.{expert}.{proj}.{field}"
@@ -244,26 +284,15 @@ class _GLUStoreView:
 
 
 # One reader pool for the whole process. A miss is IO, not compute: the
-# useful width is the storage queue depth, so the default is wider than the
-# core count. ``OMLX_MOE_OFFLOAD_IO_WORKERS`` <= 1 (or unparseable) keeps the
-# serial path and creates no threads at all;
-# ``OMLX_MOE_OFFLOAD_IO_BATCH`` caps how many experts' payloads may be in
-# flight, which is what bounds the extra host memory the pipeline holds.
+# useful width is the storage queue depth, so it is wider than the core
+# count. ``_IO_WORKERS`` <= 1 keeps the serial path and creates no threads.
+# At most 4 x workers experts' payloads are in flight, which is what bounds
+# the extra host memory the pipeline holds.
 _IO_WORKERS = 12
 _IO_LOCK = threading.Lock()
 _IO_POOL: ThreadPoolExecutor | None = None
 _IO_BATCH = 0
 _IO_CONFIGURED = False
-
-
-def _env_int(name: str, default: int, invalid: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return invalid
 
 
 def _io_pool() -> ThreadPoolExecutor | None:
@@ -272,12 +301,9 @@ def _io_pool() -> ThreadPoolExecutor | None:
     with _IO_LOCK:
         if not _IO_CONFIGURED:
             _IO_CONFIGURED = True
-            workers = _env_int("OMLX_MOE_OFFLOAD_IO_WORKERS", _IO_WORKERS, 0)
+            workers = _IO_WORKERS
             if workers > 1:
-                _IO_BATCH = max(
-                    1,
-                    _env_int("OMLX_MOE_OFFLOAD_IO_BATCH", 4 * workers, 4 * workers),
-                )
+                _IO_BATCH = 4 * workers
                 _IO_POOL = ThreadPoolExecutor(
                     max_workers=workers, thread_name_prefix="omlx-moe-io"
                 )
@@ -291,13 +317,17 @@ def _io_batch() -> int:
 
 
 def _shutdown_io_pool() -> None:
-    """Drop the pool; the next fetch re-reads the environment (tests)."""
+    """Drop the pool; the next fetch rebuilds it from ``_IO_WORKERS`` (tests)."""
     global _IO_POOL, _IO_BATCH, _IO_CONFIGURED
     with _IO_LOCK:
         pool, _IO_POOL, _IO_BATCH, _IO_CONFIGURED = _IO_POOL, None, 0, False
     if pool is not None:
         pool.shutdown(wait=True)
 
+
+# Eviction score decay (the best setting of a replayed-trace grid).
+_SCORE_DECAY = 0.7
+_SCORE_DECAY_EVERY = 4
 
 # Poll interval while the overlap path waits on reads (see _GpuKeepalive).
 _KEEPALIVE_PERIOD_S = 50e-6
@@ -346,8 +376,20 @@ def _gpu_keepalive() -> _GpuKeepalive:
     return ka
 
 
+def _drain(pending: dict) -> None:
+    """Cancel or finish unused reads, so no read outlives the shard descriptors."""
+    futures = [f for group in pending.values() for _, _, _, f in group]
+    for future in futures:
+        future.cancel()
+    if futures:
+        wait(futures)
+
+
 class ExpertCache:
-    """Contiguous resident slots over one layer's experts, LRU eviction.
+    """Contiguous resident slots over one layer's experts.
+
+    A miss evicts the expert with the lowest decayed routing count (+1 per
+    route, x``_SCORE_DECAY`` every ``_SCORE_DECAY_EVERY`` calls).
 
     Holds no reference to the wrapped module's expert tensors — only the
     resident slots and the store view. That is the difference between saving
@@ -357,26 +399,30 @@ class ExpertCache:
 
     moe_offload_cache = True  # walked by materialize_offload_state / stats
 
-    def __init__(self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView):
-        self.n_experts = glu.gate_proj["weight"].shape[0]
-        self.capacity = min(capacity, self.n_experts)
-        self.projs = _PROJS
+    def __init__(
+        self,
+        glu: nn.Module,
+        capacity: int,
+        disk: _GLUStoreView,
+        floor: int = 1,
+        *,
+        projs=_PROJS,
+    ):
+        self.n_experts = glu[projs[0]]["weight"].shape[0]
+        self.full_capacity = min(capacity, self.n_experts)
+        # The capacity release_slots() shrinks to: the routing top-k floor.
+        self.floor = min(max(floor, 1), self.full_capacity)
+        self.projs = projs
         self.disk = disk
-        self.resident: dict[str, list] = {}
-        for name in self.projs:
-            lin = getattr(glu, name)
-            has_b = lin.get("biases") is not None
-            w, s = lin["weight"], lin["scales"]
-            b = lin["biases"] if has_b else None
-            self.resident[name] = [
-                mx.zeros((self.capacity,) + w.shape[1:], dtype=w.dtype),
-                mx.zeros((self.capacity,) + s.shape[1:], dtype=s.dtype),
-                (
-                    None
-                    if b is None
-                    else mx.zeros((self.capacity,) + b.shape[1:], dtype=b.dtype)
-                ),
+        self._staging = None
+        self._slot_specs = {
+            name: [
+                None if lin.get(f) is None else (lin[f].shape[1:], lin[f].dtype)
+                for f in ("weight", "scales", "biases")
             ]
+            for name in self.projs
+            for lin in (getattr(glu, name),)
+        }
         # Per-projection quantization metadata: mixed-bit checkpoints (e.g.
         # oQ profiles with 8-bit down_proj over 4-bit gate/up) are valid and
         # must not inherit gate_proj's parameters.
@@ -388,11 +434,92 @@ class ExpertCache:
             )
             for name in self.projs
         }
-        self.slot_of: dict[int, int] = {}  # expert id -> slot, LRU ordered
-        self.free = list(range(self.capacity))
-        self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
+        self.score = np.zeros(self.n_experts, dtype=np.float32)
+        self._calls = 0
         self.hits = self.misses = 0
+        self.fetched_bytes = 0
+        self._allocate(self.full_capacity)
+        self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+
+    def _allocate(self, capacity: int) -> None:
+        """Replace the slots with ``capacity`` empty ones, dropping every expert."""
+        self.capacity = capacity
+        self.resident: dict[str, list] = {
+            name: [
+                None if spec is None else mx.zeros((capacity,) + spec[0], dtype=spec[1])
+                for spec in specs
+            ]
+            for name, specs in self._slot_specs.items()
+        }
+        self.slot_of: dict[int, int] = {}  # Expert id -> slot
+        self.slot_expert = np.full(capacity, -1, dtype=np.int64)
+        self.free = list(range(capacity))
+        self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
         self.warm = False
+
+    def _resize(self, capacity: int) -> None:
+        """Change the slot count, keeping the hottest resident experts that fit.
+
+        Kept experts move to the first slots in slot order, so growing a full
+        cache keeps every expert in its slot. A failed eval leaves the old state.
+        """
+        slots = np.flatnonzero(self.slot_expert >= 0)
+        if len(slots) > capacity:
+            counts = self.score[self.slot_expert[slots]]
+            slots = np.sort(slots[np.argsort(-counts, kind="stable")[:capacity]])
+        experts = self.slot_expert[slots]
+        n = len(slots)
+        in_place = n == 0 or int(slots[-1]) == n - 1  # slots 0..n-1
+        index = mx.array(slots, dtype=mx.int32)
+
+        def rows(a: mx.array) -> mx.array:
+            if n == capacity and not in_place:
+                return mx.take(a, index, axis=0)
+            out = mx.zeros((capacity,) + a.shape[1:], dtype=a.dtype)
+            if n:
+                out[:n] = a[:n] if in_place else mx.take(a, index, axis=0)
+            return out
+
+        resident = {
+            name: [None if a is None else rows(a) for a in triple]
+            for name, triple in self.resident.items()
+        }
+        slot_map = np.full(self.n_experts, -1, dtype=np.int32)
+        slot_map[experts] = np.arange(n, dtype=np.int32)
+        expert_map = mx.array(slot_map)
+        mx.eval(
+            expert_map,
+            *(a for triple in resident.values() for a in triple if a is not None),
+        )
+        self.resident = resident
+        self.map = expert_map
+        self.capacity = capacity
+        self.slot_of = {int(e): s for s, e in enumerate(experts.tolist())}
+        self.slot_expert = np.full(capacity, -1, dtype=np.int64)
+        self.slot_expert[:n] = experts
+        self.free = list(range(n, capacity))
+        self.warm = n == self.n_experts
+
+    def release_slots(self, capacity: int | None = None) -> int:
+        """Shrink to ``capacity`` slots (default ``floor``); return the bytes given up.
+
+        The resident experts with the highest routing counts stay resident."""
+        capacity = self.floor if capacity is None else max(capacity, self.floor)
+        if capacity >= self.capacity:
+            return 0
+        freed = (self.capacity - capacity) * self.expert_bytes
+        self._resize(capacity)
+        return freed
+
+    def restore_slots(self) -> int:
+        """Grow back to the full capacity, keeping the resident experts.
+
+        Returns the bytes the slots grew by."""
+        if self.capacity >= self.full_capacity:
+            return 0
+        added = (self.full_capacity - self.capacity) * self.expert_bytes
+        self._resize(self.full_capacity)
+        return added
 
     def _plans(self, e: int) -> list:
         """Read plans for expert ``e``'s tensors, in slot-write order."""
@@ -405,28 +532,43 @@ class ExpertCache:
                 out.append((name, 2, self.disk.plan(name, "biases", e)))
         return out
 
-    def _reserve(self) -> int:
-        """Claim a slot, evicting the LRU expert if none is free."""
+    def _submit(self, pool, e: int) -> list:
+        """Start reading expert ``e``; a task per tensor keeps its reads parallel."""
+        read = self._staging.read if self._staging else CheckpointExpertStore.read
+        return [
+            (name, field, plan, pool.submit(read, plan))
+            for name, field, plan in self._plans(e)
+        ]
+
+    def _reserve(self, protected=frozenset()) -> int:
+        """Claim a slot, evicting the lowest-count expert outside ``protected``."""
         if self.free:
-            slot = self.free.pop()
-        else:
-            old_e = next(iter(self.slot_of))  # LRU victim
-            slot = self.slot_of.pop(old_e)
-            self.map[old_e] = -1
+            return self.free.pop()
+        scores = self.score[self.slot_expert]
+        for e in protected:
+            slot = self.slot_of.get(e)
+            if slot is not None:
+                scores[slot] = np.inf
+        slot = int(np.argmin(scores))
+        old_e = int(self.slot_expert[slot])
+        del self.slot_of[old_e]
+        self.slot_expert[slot] = -1
+        self.map[old_e] = -1
         return slot
 
     def _write(self, slot: int, payload: list) -> None:
         """Copy one expert's fetched bytes into ``slot``."""
+        convert = self._staging.to_mx if self._staging else CheckpointExpertStore.to_mx
         for name, field, plan, raw in payload:
-            self.resident[name][field][slot] = CheckpointExpertStore.to_mx(plan, raw)
+            self.resident[name][field][slot] = convert(plan, raw)
 
-    def _install(self, e: int, payload: list | None = None) -> int:
+    def _install(
+        self, e: int, payload: list | None = None, protected=frozenset()
+    ) -> int:
         if payload is None:
-            payload = [
-                (n, f, pl, CheckpointExpertStore.read(pl))
-                for n, f, pl in self._plans(e)
-            ]
-        slot = self._reserve()
+            read = self._staging.read if self._staging else CheckpointExpertStore.read
+            payload = [(n, f, pl, read(pl)) for n, f, pl in self._plans(e)]
+        slot = self._reserve(protected)
         try:
             self._write(slot, payload)
         except BaseException:
@@ -434,35 +576,43 @@ class ExpertCache:
             self.free.append(slot)
             raise
         self.slot_of[e] = slot
+        self.slot_expert[slot] = e
         self.map[e] = slot
+        self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
         return slot
 
     def ensure(self, idx: mx.array) -> None:
-        """Make every expert in ``idx`` resident.
+        """Make every expert in ``idx`` resident; misses never evict the call's experts.
 
-        Two passes. The first classifies the call's misses without touching
-        any cache state and starts their reads on the IO pool, at most
-        ``OMLX_MOE_OFFLOAD_IO_BATCH`` experts in flight; the second is the
-        serial install loop, which takes bytes from the pipeline instead of
-        reading them itself (an expert the first pass did not queue, because
-        eviction unseated it in the meantime, falls back to a serial read).
-        Every mutation — ``slot_of``, ``free``, ``map``, the counters, the
-        slots — happens on the calling thread in the serial order, so LRU
-        victims, hit/miss counts and resident bytes are identical to the
-        serial path. Concurrent ``ensure`` calls on one cache stay
-        unsupported, exactly as before.
-
-        The ``.tolist()`` is a device->host readback and therefore a sync per
-        MoE layer per step. Removing it needs prefetch (resolve layer L+1's
-        residency during layer L's compute) — deliberately not in v1.
+        Reads run on the IO pool; slot writes and eviction stay on this thread.
         """
         if self.warm:  # nothing can miss; skip it
             return
-        self._ensure_ids(set(int(e) for e in idx.reshape(-1).tolist()))
+        self._ensure_ids(idx.reshape(-1).tolist())
 
-    def _ensure_ids(self, needed: set, on_slow_read=None) -> bool:
-        """:meth:`ensure` for a route set already read back from the device.
+    def _bind_staging(self) -> None:
+        staging = self.disk._store._staging
+        self._staging = staging.for_owner() if staging is not None else None
+
+    def _read_ahead(self, ids, limit: int) -> dict:
+        """Start the first ``limit`` misses' reads without touching cache state.
+
+        Pass the result to :meth:`_ensure_ids` as ``pending``."""
+        self._bind_staging()
+        pool = _io_pool()
+        out: dict[int, list] = {}
+        if pool is None:
+            return out
+        for e in dict.fromkeys(int(e) for e in ids):
+            if len(out) >= limit:
+                break
+            if e not in self.slot_of:
+                out[e] = self._submit(pool, e)
+        return out
+
+    def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
+        """:meth:`ensure` for routes already read back from the device.
 
         With ``on_slow_read`` (the decode overlap path), the call checks once,
         at its first miss and before any slot write, whether that expert's
@@ -471,46 +621,47 @@ class ExpertCache:
         is evaluated right before the first slot write, and the rest of the
         call's reads are waited on with the GPU kept busy (see
         :meth:`OffloadSwitchGLU._forward_overlap`). Returns whether that
-        happened.
+        happened. ``pending`` holds reads from :meth:`_read_ahead`.
         """
+        self._bind_staging()
+        pending = dict(pending or {})
+        needed = list(dict.fromkeys(int(e) for e in ids))
+        if len(needed) > self.capacity:
+            _drain(pending)
+            raise ValueError("Expert cache capacity is smaller than the call's routes")
+        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
+        self._calls += 1
+        if self._calls % _SCORE_DECAY_EVERY == 0:
+            self.score *= _SCORE_DECAY
+        misses = [e for e in needed if e not in self.slot_of]
+        self.hits += len(needed) - len(misses)
+        if not misses:
+            _drain(pending)
+            return False
+        protected = frozenset(needed)
         pool = _io_pool()
-        queue = [e for e in needed if e not in self.slot_of] if pool is not None else []
         window = _io_batch()
-        pending: dict[int, list] = {}
         sent = 0
         keepalive = barrier = None
         slow = False
 
         def prefetch(upto: int) -> None:
             nonlocal sent
-            while sent < min(upto, len(queue)):
-                e = queue[sent]
+            if pool is None:
+                return
+            while sent < min(upto, len(misses)):
+                e = misses[sent]
                 sent += 1
-                pending[e] = []
-                for name, field, plan in self._plans(e):
-                    pending[e].append(
-                        (
-                            name,
-                            field,
-                            plan,
-                            pool.submit(CheckpointExpertStore.read, plan),
-                        )
-                    )
+                if e not in pending:
+                    pending[e] = self._submit(pool, e)
 
         try:
             prefetch(window)
             deadline = time.perf_counter() + _OVERLAP_GRACE_S
-            done = 0
-            for e in needed:
-                if e in self.slot_of:
-                    slot = self.slot_of.pop(e)  # re-insert: LRU order
-                    self.slot_of[e] = slot
-                    self.hits += 1
-                    continue
+            for done, e in enumerate(misses):
                 self.misses += 1
-                # Refill an exhausted window before falling back to a serial read.
-                if sent < len(queue) and queue[sent] == e:
-                    prefetch(done + window)
+                # Count the current payload in the window until its writes finish.
+                prefetch(done + window)
                 group = pending.get(e)
                 if on_slow_read is not None:  # the first miss: nothing written yet
                     futures = [f for _, _, _, f in group or ()]
@@ -521,10 +672,8 @@ class ExpertCache:
                         keepalive = _gpu_keepalive()
                     on_slow_read = None
                 if group is None:
-                    self._install(e)
+                    self._install(e, protected=protected)
                     continue
-                # Count the current payload in the window until its writes finish.
-                prefetch(done + window)
                 if keepalive is not None:
                     keepalive.wait([f for _, _, _, f in group])
                 if barrier is not None:
@@ -533,16 +682,11 @@ class ExpertCache:
                 self._install(
                     e,
                     [(name, field, plan, f.result()) for name, field, plan, f in group],
+                    protected,
                 )
                 del pending[e], group
-                done += 1
         finally:
-            # Finish reads before the store's shard descriptors can be released.
-            futures = [f for group in pending.values() for _, _, _, f in group]
-            for future in futures:
-                future.cancel()
-            if futures:
-                wait(futures)
+            _drain(pending)
         # No mx.eval here: installs are already-materialized host arrays, and
         # evaluating every resident tensor on every miss measured 22% slower
         # at identical peak memory. Prefill's transient is bounded by the
@@ -575,23 +719,64 @@ class ExpertCache:
 _SORT_MIN_ROUTES = 64
 
 
+def _pad_floor(capacity: int) -> int:
+    # GatherQMM uses sorted QMM only when B >= 16 and B / E >= 4
+    # (E = resident slots); below that, padding would change kernels.
+    return max(16, 4 * capacity)
+
+
+def _sorted_qmm(routes: int, experts: int) -> bool:
+    return routes >= max(_SORT_MIN_ROUTES, _pad_floor(experts))
+
+
+def _expert_route_chunks(
+    run_starts: np.ndarray, n_routes: int, capacity: int
+) -> list[tuple[int, int]]:
+    """Chunks of at most ``capacity`` experts, power-of-two sized if that pads less."""
+    cuts = run_starts[::capacity].tolist() + [n_routes]
+    whole = list(zip(cuts[:-1], cuts[1:]))
+    floor = _pad_floor(capacity)
+    if any(end - start < floor for start, end in whole):
+        return whole
+    packed = []
+    start = 0
+    while start < n_routes:
+        first = int(np.searchsorted(run_starts, start, side="right")) - 1
+        last = first + capacity
+        limit = int(run_starts[last]) if last < len(run_starts) else n_routes
+        size = 1 << ((limit - start).bit_length() - 1)
+        tail = n_routes - start - size
+        if 0 < tail < floor:
+            size = size // 2 if size // 2 >= floor else limit - start
+        if size < floor:
+            return whole
+        packed.append((start, start + size))
+        start += size
+
+    def padded_rows(chunks):
+        return sum(1 << (end - start - 1).bit_length() for start, end in chunks)
+
+    return packed if padded_rows(packed) < padded_rows(whole) else whole
+
+
 class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
-    def __init__(self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView):
+    def __init__(
+        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+    ):
         super().__init__()
-        self.cache = ExpertCache(glu, capacity, disk)
+        self.cache = ExpertCache(glu, capacity, disk, floor)
         self.activation = glu.activation
         # Fetch/compute overlap in decode: the GPU stays busy while slow
-        # reads of missing experts are pending. OMLX_MOE_OFFLOAD_OVERLAP=0
-        # keeps the serial order (read, then compute) for every step.
-        self._overlap = os.environ.get("OMLX_MOE_OFFLOAD_OVERLAP", "1") != "0"
+        # reads of missing experts are pending.
+        self._overlap = True
 
-    def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
+    def _glu(self, x: mx.array, slots: mx.array, do_sort=False) -> mx.array:
         c = self.cache
-        up = c.qmm("up_proj", x, slots)
-        gate = c.qmm("gate_proj", x, slots)
-        return c.qmm("down_proj", self.activation(up, gate), slots)
+        up = c.qmm("up_proj", x, slots, do_sort)
+        gate = c.qmm("gate_proj", x, slots, do_sort)
+        return c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
 
     def _glu_routes(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
         """The experts' output for the flat route positions ``pos`` only.
@@ -640,7 +825,7 @@ class OffloadSwitchGLU(nn.Module):
                 mx.async_eval(y_hit)
             return y_hit
 
-        slow = c._ensure_ids(set(flat), on_slow_read)
+        slow = c._ensure_ids(flat, on_slow_read)
         if y_hit is None:  # fast reads, or no resident route: one gather
             out = self._glu(mx.expand_dims(x, (-2, -3)), mx.take(c.map, indices))
             out = out.squeeze(-2)
@@ -668,16 +853,11 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        # Mirror the stock SwitchGLU's sort rule exactly (threshold and all):
-        # decode calls are far below it, and forcing the sort there measured
-        # slower than it saved.
-        do_sort = indices.size >= _SORT_MIN_ROUTES
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+        out = self._glu(x, slots, do_sort)
         if do_sort:
             out = _scatter_unsort(out, inv, indices.shape)
         return out.squeeze(-2)
@@ -688,10 +868,10 @@ class OffloadSwitchGLU(nn.Module):
         """Over-capacity prefill: chunk the routes on expert boundaries.
 
         ``ids[t * k + j]`` is the expert of token ``t``'s ``j``-th route. The
-        routes are sorted by expert and cut into chunks holding every route
-        of up to ``capacity`` distinct experts, the same shape as the
-        DeepSeek V4.1 adapter's sorted prefill: an expert's routes all land
-        in one chunk, so each expert is installed at most once per call
+        routes are sorted by expert, resident experts first, and cut into
+        chunks of up to ``capacity`` distinct experts (see
+        :func:`_expert_route_chunks`), the same shape as the DeepSeek V4.1
+        adapter's sorted prefill: each expert is installed at most once per call
         (the token-chunked path re-fetched an expert in every chunk that
         touched it, evicting on the way). Routes within a chunk are
         independent — the cross-expert weighted sum happens in the caller —
@@ -699,55 +879,67 @@ class OffloadSwitchGLU(nn.Module):
         the resident model would choose for the whole call (sorted at or
         above the stock threshold, else unsorted), and the outputs are put
         back in route order once at the end. Each chunk is evaluated before
-        the next is built, which bounds the prefill transient.
+        the next is built, which bounds the prefill transient. The next
+        chunk's first reads start before that eval; their slot writes wait.
         """
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
-        order = np.argsort(ids_np, kind="stable")  # routes grouped by expert
+        resident = np.zeros(c.n_experts, dtype=np.bool_)
+        resident[c.slot_expert[c.slot_expert >= 0]] = True
+        # Resident experts first: a miss evicts only experts already used.
+        rank = ids_np + (~resident[ids_np]) * c.n_experts
+        order = np.argsort(rank, kind="stable")  # routes grouped by expert
         sorted_ids = ids_np[order]
         # every position where a new expert's run begins, chunked by capacity
         run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
         run_starts = np.concatenate(([0], run_starts))
-        cuts = run_starts[:: c.capacity].tolist() + [len(ids)]
+        chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
         outs = []
-        for start, end in zip(cuts[:-1], cuts[1:]):
-            chunk_ids = sorted_ids[start:end]
-            c.ensure(mx.array(np.unique(chunk_ids), dtype=mx.int32))
-            n_routes = end - start
-            padded_routes = n_routes
-            # GatherQMM uses sorted QMM only when B >= 16 and B / E >= 4
-            # (E = resident slots); below that, padding would change kernels.
-            if n_routes >= max(16, 4 * c.capacity):
-                # Power-of-two sizes repeat across layers, so the Metal pool
-                # reuses those buffers instead of keeping one per size.
-                padded_routes = 1 << (n_routes - 1).bit_length()
-            token_ids = order[start:end] // k
-            if padded_routes != n_routes:
-                chunk_ids = np.pad(
-                    chunk_ids, (0, padded_routes - n_routes), mode="edge"
-                )
-                token_ids = np.pad(
-                    token_ids, (0, padded_routes - n_routes), mode="edge"
-                )
-            slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
-            slots = slots.reshape(-1, 1)
-            t_idx = mx.array(token_ids, dtype=mx.int32)
-            xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
-            inv = None
-            if do_sort:
-                xe, slots, inv = _gather_sort(xe, slots)
-            up = c.qmm("up_proj", xe, slots, do_sort)
-            gate = c.qmm("gate_proj", xe, slots, do_sort)
-            o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-            if do_sort:
-                o = _scatter_unsort(o, inv, (padded_routes, 1))
-            o = o.squeeze(-2)[:n_routes, 0, :]
-            mx.eval(o)
-            outs.append(o)
+        ahead: dict = {}
+        try:
+            for n, (start, end) in enumerate(chunks):
+                chunk_ids = sorted_ids[start:end]
+                c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                ahead = {}
+                n_routes = end - start
+                padded_routes = n_routes
+                if do_sort:
+                    padded_routes = max(
+                        _pad_floor(c.capacity), 1 << (n_routes - 1).bit_length()
+                    )
+                token_ids = order[start:end] // k
+                if padded_routes != n_routes:
+                    chunk_ids = np.pad(
+                        chunk_ids, (0, padded_routes - n_routes), mode="edge"
+                    )
+                    token_ids = np.pad(
+                        token_ids, (0, padded_routes - n_routes), mode="edge"
+                    )
+                slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
+                slots = slots.reshape(-1, 1)
+                t_idx = mx.array(token_ids, dtype=mx.int32)
+                xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
+                inv = None
+                if do_sort:
+                    xe, slots, inv = _gather_sort(xe, slots)
+                o = self._glu(xe, slots, do_sort)
+                if do_sort:
+                    o = _scatter_unsort(o, inv, (padded_routes, 1))
+                o = o.squeeze(-2)[:n_routes, 0, :]
+                if n + 1 < len(chunks):
+                    s1, e1 = chunks[n + 1]
+                    ahead = c._read_ahead(
+                        np.unique(sorted_ids[s1:e1]).tolist(), _io_batch()
+                    )
+                mx.eval(o)
+                outs.append(o)
+        finally:
+            _drain(ahead)
         out = mx.concatenate(outs, axis=0)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
+        inverse = np.empty(order.size, dtype=np.int32)
+        inverse[order] = np.arange(order.size, dtype=np.int32)
+        return mx.take(out, mx.array(inverse), axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         # A single _forward must have every expert it routes to resident AT
@@ -768,10 +960,56 @@ class OffloadSwitchGLU(nn.Module):
         if len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
-        # every chunk runs the kernel the resident model would have used.
-        out = self._forward_expert_major(flat_x, ids, k, indices.size >= 64)
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
+        out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
+
+
+class OffloadSwitchReLU2(OffloadSwitchGLU):
+    """Mistral latent experts with the shared slot and route scheduler."""
+
+    offloaded = True
+
+    def __init__(self, mlp: SwitchClampedReLU2MLP, capacity, disk, floor):
+        nn.Module.__init__(self)
+        self.train(mlp.training)
+        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
+        self.clamp_scale = mlp.clamp_scale
+        self._overlap = True
+
+    def _glu(self, x, slots, do_sort=False):
+        w, scales, _ = self.cache.resident["w1"]
+        if not do_sort and _can_fuse_relu2(
+            x, slots, w, scales, self.cache.qparams["w1"]
+        ):
+            h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
+            if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
+                down, down_scales, _ = self.cache.resident["w2"]
+                return mxfp4_down(h, down, down_scales, slots)
+        else:
+            h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
+        return self.cache.qmm("w2", h, slots, do_sort)
+
+    def __call__(self, x, indices, scores=None, weighted_sum=False):
+        out = super().__call__(x, indices)
+        if not weighted_sum:
+            return out
+        if _sort_experts(indices) and _can_sum_routes(out, indices):
+            w, scales, _ = self.cache.resident["w1"]
+            if self.training or not _can_fuse_relu2(
+                mx.expand_dims(x, (-2, -3)),
+                indices,
+                w,
+                scales,
+                self.cache.qparams["w1"],
+            ):
+                # Invariant: slot outputs are already in route order.
+                return quant_fast.moe_weighted_sum(
+                    out.reshape(indices.size, 1, -1),
+                    mx.arange(indices.size, dtype=mx.uint32),
+                    scores,
+                )
+        return _combine_experts(out, scores)
 
 
 def _resolve_model_dir(model_path: str | Path) -> Path | None:
@@ -905,6 +1143,9 @@ def _resolve_store_view(
             return None, f"{proj} is not a QuantizedSwitchLinear"
         if "bias" in lin:
             return None, f"{proj} has per-expert bias (unsupported)"
+        if lin.get("global_scale") is not None:
+            # The slot matmul does not pass the NVFP4 tensor scale.
+            return None, f"{proj} has an NVFP4 global_scale (unsupported)"
         n = lin["weight"].shape[0] if n is None else n
         fields_of[proj] = ["weight", "scales"] + (
             ["biases"] if lin.get("biases") is not None else []
@@ -939,6 +1180,19 @@ def _resolve_store_view(
     return view, None
 
 
+def _configure_staging(store, counts):
+    if not counts:
+        return
+    sizes = [
+        size for size, count in sorted(counts.items()) for _ in range(count * EXPERTS)
+    ]
+    # mlx: allocations round up to 16 KiB pages.
+    if sum((size + 16383) // 16384 * 16384 for size in sizes) <= MAX_BYTES:
+        store._staging = Staging(sizes, store.read, store.to_mx)
+    else:
+        logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
+
+
 def apply_moe_expert_offload(
     model,
     model_path: str | Path,
@@ -946,12 +1200,11 @@ def apply_moe_expert_offload(
     *,
     mtp_resident: bool = False,
 ) -> int:
-    """Replace covered SwitchGLU instances with offloaded ones.
+    """Replace covered routed experts with offloaded ones.
 
-    Returns the number of layers wrapped (0 when disabled via
-    ``OMLX_MOE_EXPERT_OFFLOAD=0``, the model has no stock SwitchGLU, or the
-    checkpoint does not cover them). Must run before lazy weights are
-    materialized for the memory saving to exist.
+    Returns the number of layers wrapped (0 when the model has no stock
+    SwitchGLU or the checkpoint does not cover them). Must run before lazy
+    weights are materialized for the memory saving to exist.
 
     ``mtp_resident`` keeps the embedded MTP draft head's experts resident
     (glm5_next Lightning MTP + offload; see
@@ -959,22 +1212,67 @@ def apply_moe_expert_offload(
     ``mtp.*`` is skipped by the generic traversal below). Other families
     reject the combination at validation.
     """
-    if os.environ.get("OMLX_MOE_EXPERT_OFFLOAD", "1") == "0":
-        return 0
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
         return 0
     minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    kind = config.get("model_type")
+    if kind == "deepseek_v41":
+        return 0
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    staging_sizes = Counter()
+    if kind == "mistral_large5":
+        count, layout = mistral_expert_layout(config, store)
+        capacity = min(count, max(minimum, round(count * resident_fraction)))
+        modules = dict(model.named_modules())
+        for path in layout:
+            mlp = modules[path.rsplit(".", 1)[0]]
+            mlp.switch_mlp = OffloadSwitchReLU2(
+                mlp.switch_mlp, capacity, _GLUStoreView(store, path), minimum
+            )
+            if STAGING_AVAILABLE and capacity < count:
+                staging_sizes |= Counter(
+                    plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
+                )
+        _configure_staging(store, staging_sizes)
+        for layer in model.language_model.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+        return len(layout)
+
+    layout = {}
+    wrapped = 0
+    if trellis_offload.is_trellis(config):
+        count, layout = oqh_switch_layout(config, store)
+        capacity = min(count, max(minimum, round(count * resident_fraction)))
+        modules = dict(model.named_modules())
+        for path in layout:
+            if not store.has(f"{path}.gate_up_proj.tq_words"):
+                continue
+            target = path if path in modules else f"language_model.{path}"
+            glu = modules[target]
+            fields = trellis_offload.PAGED_FIELDS
+            cache = SlotCache(
+                {p: glu[p] for p in fields},
+                capacity,
+                _GLUStoreView(store, path),
+                fields,
+            )
+            object.__setattr__(glu, "cache", cache)
+            if kind == "inkling2_loop":
+                layer = modules[target.rsplit(".", 2)[0]]
+                layer.compile_around_experts()
+            wrapped += 1
+            _sync_and_clear_cache()
+        if wrapped == len(layout):
+            return wrapped
+        del modules
 
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
@@ -983,13 +1281,25 @@ def apply_moe_expert_offload(
     # omlx.patches.deepseek_v4.moe_offload.
     from .glm_moe_dsa.moe_offload import apply_glm_moe_expert_offload
 
-    wrapped = apply_glm_moe_expert_offload(model, model_dir, resident_fraction)
+    wrapped += apply_glm_moe_expert_offload(model, model_dir, resident_fraction)
     from .deepseek_v4.moe_offload import apply_deepseek_v4_moe_expert_offload
 
     wrapped += apply_deepseek_v4_moe_expert_offload(
-        model, model_dir, resident_fraction, mtp_resident=mtp_resident
+        model, model_dir, resident_fraction, mtp_resident=mtp_resident or bool(layout)
     )
+    if kind == "inkling2_loop":
+        from .inkling2.moe_offload import apply_inkling2_moe_expert_offload
+
+        wrapped += apply_inkling2_moe_expert_offload(
+            model, model_dir, resident_fraction
+        )
     total_bytes = resident_bytes = 0
+    staging_requested = (
+        is_qwen4_exp_model_type(kind)
+        and not mtp_resident
+        and resident_fraction < 1
+        and STAGING_AVAILABLE
+    )
     for parent, key, glu, path in list(_iter_switch_glus(model)):
         if mtp_resident and _is_mtp_path(path):
             # Lightning MTP drafts from this head every step; streaming its
@@ -998,8 +1308,12 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if layout or kind in ("qwen3_5_moe", "qwen4_moe")
+            else path
         )
+        if layout and checkpoint_path not in layout:
+            continue
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
@@ -1017,7 +1331,14 @@ def apply_moe_expert_offload(
         )
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
-        new = OffloadSwitchGLU(glu, capacity, view)
+        new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        # Keep children the model reads beside the projections (mlx-lm's Muse
+        # Spark holds its post-expert norm on the experts module).
+        for name, child in glu.children().items():
+            if name not in (*_PROJS, "activation"):
+                setattr(new, name, child)
+        if staging_requested:
+            staging_sizes |= Counter(p.nbytes for _, _, p in new.cache._plans(0))
         if isinstance(parent, nn.Module):
             setattr(parent, key, new)  # registers via Module.__setattr__
         else:
@@ -1027,6 +1348,10 @@ def apply_moe_expert_offload(
         # to total RAM, so drain per layer to bound the load transient
         # (same reasoning as the gate/up fusion patch, #2304).
         _sync_and_clear_cache()
+
+    if layout and wrapped != len(layout):
+        raise ValueError("Not all oQh expert layers were bound to offload slots")
+    _configure_staging(store, staging_sizes)
 
     if total_bytes:
         logger.info(
@@ -1061,20 +1386,39 @@ def estimate_offload_admission_bytes(
     do not under-report the resident share. Falls back to ``full_size`` on
     any failure — admission must never get more permissive by accident.
     """
-    if os.environ.get("OMLX_MOE_EXPERT_OFFLOAD", "1") == "0":
-        return full_size
     try:
         model_dir = _resolve_model_dir(model_path)
         if model_dir is None:
             return full_size
         minimum = _minimum_experts(model_dir)
         config_path = Path(model_dir) / "config.json"
+        projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            kind = config.get("model_type", "")
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
-            if kind == "qwen3_5_moe":
+            if kind == "mistral_large5" or trellis_offload.is_trellis(config):
+                inspect = (
+                    mistral_expert_layout
+                    if kind == "mistral_large5"
+                    else oqh_switch_layout
+                )
+                store = CheckpointExpertStore(model_dir)
+                count, layout = inspect(config, store)
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                saved = (count - capacity) * sum(layout.values())
+                if kind == "mistral_large5" and not mtp_resident:
+                    saved += sum(
+                        store.plan_tensor(name).nbytes
+                        for name in store._specs
+                        if name.startswith("language_model.mtp.")
+                    )
+                return full_size - saved
+            if kind == "inkling2_loop":
+                projs, nvfp4_ok = ("w13", "w2"), True
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:
@@ -1088,6 +1432,7 @@ def estimate_offload_admission_bytes(
         # modules wrapped).
         stacked: dict[str, dict] = {}
         per_expert: dict[str, dict] = {}
+        nvfp4: set[str] = set()
 
         for shard in sorted(Path(model_dir).glob("*.safetensors")):
             with open(shard, "rb") as f:
@@ -1114,9 +1459,12 @@ def estimate_offload_admission_bytes(
                     )
                     continue
                 shape = spec.get("shape", ())
-                if len(shape) == 3:
+                if name.endswith(".global_scale"):
+                    # NVFP4 experts stay resident (see _resolve_store_view).
+                    nvfp4.add(name.rsplit(".", 2)[0])
+                elif len(shape) == 3:
                     parts = name.rsplit(".", 2)
-                    if len(parts) == 3 and parts[1] in _PROJS and parts[2] in (
+                    if len(parts) == 3 and parts[1] in projs and parts[2] in (
                         "weight", "scales", "biases"
                     ):
                         b = stacked.setdefault(
@@ -1126,11 +1474,11 @@ def estimate_offload_admission_bytes(
                         b["fields"].add((parts[1], parts[2]))
                         b["e"].add(int(shape[0]))
 
-        required = {(p, f) for p in _PROJS for f in ("weight", "scales")}
+        required = {(p, f) for p in projs for f in ("weight", "scales")}
         saved = 0.0
-        for b in stacked.values():
-            if not required <= b["fields"]:
-                continue  # unquantized or partial: wraps nothing
+        for container, b in stacked.items():
+            if not required <= b["fields"] or (container in nvfp4 and not nvfp4_ok):
+                continue  # unquantized, partial or NVFP4: wraps nothing
             if len(b["e"]) != 1:  # projections disagree on E
                 continue
             n = next(iter(b["e"]))
@@ -1164,34 +1512,20 @@ def materialize_offload_state(model) -> int:
     moment the VLM path ran with offload enabled. Call this right after
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
+    caches = moe_offload_caches(model)
     arrays = []
-    layers = 0
-    stack = [model]
-    seen = set()
-    while stack:
-        obj = stack.pop()
-        if id(obj) in seen:
-            continue
-        seen.add(id(obj))
-        cache = getattr(obj, "cache", None)
-        if getattr(cache, "moe_offload_cache", False):
-            layers += 1
-            arrays.append(cache.map)
-            for triple in cache.resident.values():
-                arrays.extend(a for a in triple if a is not None)
-            continue
-        if isinstance(obj, dict):
-            stack.extend(obj.values())
-        elif isinstance(obj, (list, tuple)):
-            stack.extend(obj)
+    for cache in caches:
+        arrays.append(cache.map)
+        for triple in cache.resident.values():
+            arrays.extend(a for a in triple if a is not None)
     if arrays:
         mx.eval(*arrays)
-    return layers
+    return len(caches)
 
 
-def moe_offload_stats(model) -> dict:
-    """Aggregate hit/miss counters over all offloaded layers."""
-    hits = misses = layers = 0
+def moe_offload_caches(model) -> list:
+    """Every offload cache under ``model``, in no particular order."""
+    caches = []
     stack = [model]
     seen = set()
     while stack:
@@ -1201,20 +1535,84 @@ def moe_offload_stats(model) -> dict:
         seen.add(id(obj))
         cache = getattr(obj, "cache", None)
         if getattr(cache, "moe_offload_cache", False):
-            hits += cache.hits
-            misses += cache.misses
-            layers += 1
+            caches.append(cache)
             continue
         if isinstance(obj, dict):
             stack.extend(obj.values())
         elif isinstance(obj, (list, tuple)):
             stack.extend(obj)
+    return caches
+
+
+# A sized release gives up the smallest of these shares of every cache's
+# slots above its floor whose bytes cover the shortfall.
+_RELEASE_STEPS = (0.25, 0.5, 0.75, 1.0)
+
+
+def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
+    """Shrink the caches for a prefill; return the bytes given up.
+
+    Without ``need_bytes`` every cache shrinks to its floor. With it, every
+    cache shrinks to the smallest :data:`_RELEASE_STEPS` share that frees
+    ``need_bytes`` more in all, or to its floor. ``reclaim`` runs after each
+    cache that shrank, so its old slots go back before the next one allocates."""
+    caches = [c for c in caches if hasattr(c, "release_slots")]
+    if need_bytes is None:
+        targets = [c.floor for c in caches]
+    elif need_bytes <= 0:
+        return 0
+    else:
+        for step in _RELEASE_STEPS:
+            targets = [
+                c.full_capacity - math.ceil(step * (c.full_capacity - c.floor))
+                for c in caches
+            ]
+            covered = sum(
+                max(0, c.capacity - t) * c.expert_bytes
+                for c, t in zip(caches, targets)
+            )
+            if covered >= need_bytes:
+                break
+    released = 0
+    for c, target in zip(caches, targets):
+        freed = c.release_slots(target)
+        if freed and reclaim is not None:
+            reclaim()
+        released += freed
+    return released
+
+
+def releasable_moe_offload_bytes(caches) -> int:
+    """Bytes the caches can still give up above their floors."""
+    return sum(
+        (c.capacity - c.floor) * c.expert_bytes
+        for c in caches
+        if hasattr(c, "release_slots")
+    )
+
+
+def restore_moe_offload_slots(caches, reclaim=None) -> None:
+    """Return every cache shrunk by :func:`release_moe_offload_slots` to full size.
+
+    ``reclaim`` runs after each cache that grew, as in the release."""
+    for c in caches:
+        if hasattr(c, "restore_slots") and c.restore_slots() and reclaim is not None:
+            reclaim()
+
+
+def moe_offload_stats(model=None, caches=None) -> dict:
+    """Aggregate hit/miss/byte counters over all offloaded layers."""
+    if caches is None:
+        caches = moe_offload_caches(model)
+    hits = sum(c.hits for c in caches)
+    misses = sum(c.misses for c in caches)
     total = hits + misses
     return {
-        "layers": layers,
+        "layers": len(caches),
         "hits": hits,
         "misses": misses,
         "hit_rate": (hits / total) if total else None,
+        "fetched_bytes": sum(getattr(c, "fetched_bytes", 0) for c in caches),
     }
 
 
@@ -1223,5 +1621,9 @@ __all__ = [
     "OffloadSwitchGLU",
     "apply_moe_expert_offload",
     "materialize_offload_state",
+    "moe_offload_caches",
     "moe_offload_stats",
+    "releasable_moe_offload_bytes",
+    "release_moe_offload_slots",
+    "restore_moe_offload_slots",
 ]

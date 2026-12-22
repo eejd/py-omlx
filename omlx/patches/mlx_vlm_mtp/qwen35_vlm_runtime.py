@@ -36,7 +36,6 @@ before loading the model, satisfying the ordering for inference. The oQ path in
 
 from __future__ import annotations
 
-import importlib
 import logging
 import weakref
 from typing import Any
@@ -76,43 +75,10 @@ def apply() -> bool:
     # too; the function is idempotent so calling it twice is safe.
     _patch_vlm_model_adapter()
     _patch_vlm_outer_model_load_weights()
-    _patch_batch_cache_padding_identity()
 
     _APPLIED = True
     logger.info("mlx-vlm Qwen3.5 (dense) runtime MTP patch applied")
     return True
-
-
-def _patch_batch_cache_padding_identity() -> None:
-    """Refresh Qwen's padding metadata after ragged finalization.
-
-    Qwen keys it by array identity, so in-place updates require rebinding.
-    """
-    for module_name in ("mlx_lm.models.cache", "mlx_vlm.models.cache"):
-        try:
-            module = importlib.import_module(module_name)
-        except Exception as e:
-            logger.debug(f"{module_name} not importable: {e}")
-            continue
-        for name in ("BatchKVCache", "BatchRotatingKVCache", "BatchQuantizedKVCache"):
-            cls = getattr(module, name, None)
-            if cls is None or getattr(cls, "_omlx_padding_rebind_patched", False):
-                continue
-            original_finalize = cls.finalize
-
-            def finalize(self, _original=original_finalize):
-                padding_pending = (
-                    getattr(self, "_right_padding", None) is not None
-                    or getattr(self, "_lengths", None) is not None
-                )
-                before = getattr(self, "left_padding", None)
-                _original(self)
-                after = getattr(self, "left_padding", None)
-                if padding_pending and isinstance(after, mx.array) and after is before:
-                    self.left_padding = mx.array(after)
-
-            cls.finalize = finalize
-            cls._omlx_padding_rebind_patched = True
 
 
 def _patch_vlm_outer_model_load_weights() -> None:
@@ -133,7 +99,7 @@ def _patch_vlm_outer_model_load_weights() -> None:
     if getattr(cls, "_omlx_mtp_norm_repair_patched", False):
         return
 
-    original_load_weights = cls.load_weights
+    own_load_weights = cls.__dict__.get("load_weights")
 
     def load_weights(self, weights, strict=True):
         from ..mlx_lm_mtp.norm_repair import repair_legacy_head_norms
@@ -143,7 +109,9 @@ def _patch_vlm_outer_model_load_weights() -> None:
             weights, _ = repair_legacy_head_norms(weights)
         except Exception:
             logger.warning("MTP head-norm repair failed", exc_info=True)
-        return original_load_weights(self, weights, strict=strict)
+        if own_load_weights is not None:
+            return own_load_weights(self, weights, strict=strict)
+        return super(cls, self).load_weights(weights, strict=strict)
 
     cls.load_weights = load_weights
     cls._omlx_mtp_norm_repair_patched = True
@@ -283,8 +251,16 @@ def _register_mtp_classes_for_vlm(q35_lang: Any) -> None:
                 cache = [None] * len(self.layers)
 
             mask = create_attention_mask(fused, cache[0] if cache else None)
+            # mlx-vlm builds a single (3, 1, L) row from an int cache offset, but
+            # its fused MRoPE kernel reads one row per batch row.
+            offset = getattr(cache[0], "offset", 0) if cache else 0
+            position_ids = None
+            if isinstance(offset, int):
+                batch, length = fused.shape[:2]
+                positions = mx.arange(offset, offset + length)
+                position_ids = mx.broadcast_to(positions, (3, batch, length))
             for layer, c in zip(self.layers, cache):
-                fused = layer(fused, mask, c)
+                fused = layer(fused, mask, c, position_ids)
 
             return self.norm(fused)
 

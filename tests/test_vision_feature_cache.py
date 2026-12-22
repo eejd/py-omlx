@@ -226,6 +226,34 @@ class TestSSDCache:
         assert mx.allclose(result, features, atol=1e-5)
         cache2.close()
 
+    def test_numerics_revision_isolates_ssd_features(self, tmp_cache_dir):
+        features = mx.ones((4, 8))
+        mx.eval(features)
+
+        def store(numerics):
+            cache = VisionFeatureSSDCache(
+                cache_dir=tmp_cache_dir, max_memory_entries=3, numerics=numerics
+            )
+            cache.put("img_hash", "model_a", features)
+            assert _wait_until(lambda: not cache._pending_write_keys)
+            cache.close()
+
+        def lookup(numerics):
+            cache = VisionFeatureSSDCache(
+                cache_dir=tmp_cache_dir, max_memory_entries=3, numerics=numerics
+            )
+            result = cache.get("img_hash", "model_a")
+            cache.close()
+            return result
+
+        store(None)
+        # Features from before a vision-tower change are not reused...
+        assert lookup("rev-1") is None
+        store("rev-1")
+        # ...and the new revision survives a restart scan.
+        assert lookup("rev-1") is not None
+        assert lookup(None) is not None
+
     def test_ssd_eviction(self, tmp_cache_dir):
         # Very small max_size to trigger eviction
         cache = VisionFeatureSSDCache(
@@ -269,6 +297,23 @@ class TestSSDCache:
         result = ssd_cache.get("img_hash", "model_a")
         assert result is None
 
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_put_skips_non_finite_features(self, ssd_cache, value):
+        ssd_cache.put("img_hash", "model_a", mx.array([[1.0, value]]))
+
+        assert ssd_cache.get("img_hash", "model_a") is None
+
+    def test_non_finite_file_is_dropped_on_load(self, ssd_cache):
+        ssd_cache.put("img_hash", "model_a", mx.ones((4, 8)))
+        file_path = ssd_cache._file_path_for_key(_composite_key("model_a", "img_hash"))
+        assert _wait_until(lambda: _write_finished(ssd_cache, "img_hash", "model_a"))
+        mx.save_safetensors(str(file_path), {"feature": mx.full((4, 8), float("nan"))})
+        with ssd_cache._memory_lock:
+            ssd_cache._memory_cache.clear()
+
+        assert ssd_cache.get("img_hash", "model_a") is None
+        assert not file_path.exists()
+
     @pytest.mark.parametrize("operation", ["evict", "load"])
     def test_cleanup_unlink_failure(self, ssd_cache, caplog, operation):
         key = _composite_key("model", "image")
@@ -304,7 +349,6 @@ class TestSSDCache:
     def test_writer_cleanup_unlink_failure(self, ssd_cache, caplog):
         key = _composite_key("model", "image")
         file_path = ssd_cache._file_path_for_key(key)
-        temp_path = file_path.with_name(file_path.stem + "_tmp.safetensors")
 
         def fail_write(path, *args):
             Path(path).write_bytes(b"partial")
@@ -320,7 +364,12 @@ class TestSSDCache:
 
         assert key not in ssd_cache._ssd_index
         assert ssd_cache._ssd_total_size == 0
-        for path in (temp_path, file_path):
+        # Temp names carry a per-writer suffix.
+        leftover_tmps = list(
+            file_path.parent.glob(f"{file_path.stem}_tmp*.safetensors")
+        )
+        assert leftover_tmps, "failed write should leave its temp file behind"
+        for path in (file_path, *leftover_tmps):
             assert path.exists()
             assert any(
                 r.levelno == logging.WARNING

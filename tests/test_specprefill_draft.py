@@ -9,12 +9,13 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import pytest
 
 import omlx.specprefill.draft as draft_workflow
+from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
 from omlx.specprefill.policy import plan_specprefill_scoring
 
@@ -82,6 +83,7 @@ class _DraftCache:
         self.preloads: list[Any] = []
         self.reconstructions: list[Any] = []
         self.stores: list[tuple[str, list[int], list[Any], Any]] = []
+        self.hot_cache_flags: list[tuple[str, bool]] = []
 
     def fetch_cache(self, request_id: str, tokens: list[int]) -> tuple[Any, list[int]]:
         self.fetches.append((request_id, list(tokens)))
@@ -93,8 +95,11 @@ class _DraftCache:
         self.preloads.append(block_table)
         return block_table.num_tokens
 
-    def reconstruct_cache(self, block_table: Any) -> Any:
+    def reconstruct_cache(
+        self, block_table: Any, promote_to_hot_cache: bool = True
+    ) -> Any:
         self.reconstructions.append(block_table)
+        self.hot_cache_flags.append(("reconstruct", promote_to_hot_cache))
         return self.reconstructed_cache
 
     def store_cache(
@@ -104,8 +109,10 @@ class _DraftCache:
         cache_data: list[Any],
         model_cache_config: Any = None,
         boundary_snapshots: dict[int, list[Any]] | None = None,
+        hot_cache_write_back: bool = True,
     ) -> None:
         self.stores.append((request_id, list(tokens), cache_data, model_cache_config))
+        self.hot_cache_flags.append(("store", hot_cache_write_back))
 
 
 def _request_and_plan() -> tuple[Request, Any]:
@@ -141,6 +148,7 @@ def _run(
     extract_cache_states: (
         Callable[[list[Any]], tuple[list[dict[str, Any]], Any]] | None
     ) = None,
+    use_hot_cache: bool = True,
 ) -> tuple[_Tracker, _Logger, dict[str, Any]]:
     tracker = _Tracker()
     logger = _Logger()
@@ -181,6 +189,7 @@ def _run(
             extract_cache_states=extract_cache_states or (lambda cache: ([], None)),
             sync_and_clear_cache=lambda: trace["syncs"].append(stream),
             log=logger,
+            use_hot_cache=use_hot_cache,
         )
     trace["selected_indices"] = selected_indices
     trace["stream"] = stream
@@ -241,6 +250,23 @@ def test_reconstructed_cache_is_scored_and_stored():
             model_cache_config,
         )
     ]
+    assert draft_cache.hot_cache_flags == [("reconstruct", True), ("store", True)]
+
+
+def test_memory_pressure_keeps_draft_cache_out_of_hot_cache():
+    request, plan = _request_and_plan()
+    draft_cache = _DraftCache(SimpleNamespace(num_tokens=3), ["reconstructed"])
+
+    _run(
+        request,
+        plan,
+        draft_cache=draft_cache,
+        extract_cache_states=lambda cache: ([{"state": "value"}], None),
+        use_hot_cache=False,
+    )
+
+    assert draft_cache.preloads == []
+    assert draft_cache.hot_cache_flags == [("reconstruct", False), ("store", False)]
 
 
 def test_cache_fetch_error_falls_back_to_uncached_scoring():
@@ -341,7 +367,7 @@ class _ReconstructingCache(_DraftCache):
         super().__init__(block_table=SimpleNamespace(num_tokens=16))
         self.reconstruct_calls = 0
 
-    def reconstruct_cache(self, block_table: Any) -> Any:
+    def reconstruct_cache(self, block_table: Any, **kw: Any) -> Any:
         self.reconstruct_calls += 1
         return [_RecurrentLayer() for _ in range(2)]
 
@@ -414,7 +440,7 @@ class TestDraftCacheReuse:
                 "model_type": "qwen3_5",
                 "hidden_size": 64,
                 "intermediate_size": 128,
-                "num_hidden_layers": 4,
+                "num_hidden_layers": 2,
                 "num_attention_heads": 4,
                 "num_key_value_heads": 2,
                 "vocab_size": 256,
@@ -553,7 +579,7 @@ class TestDraftCacheReuse:
                     assert mx.array_equal(a, b).item()
 
     @pytest.mark.parametrize(
-        "stored,n,restored", [(1024, 1024, 768), (1154, 1216, 1024)]
+        "stored,n,restored", [(768, 768, 512), (898, 960, 768)]
     )
     def test_disk_reuse_matches_cold_scoring(self, tmp_path, stored, n, restored):
         model = self._model()
@@ -596,3 +622,27 @@ class TestDraftCacheReuse:
             ValueError, match="leave at least the last prompt token uncached"
         ):
             score_tokens(model, tokens[:64], existing_cache=cache)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "engine stopped"])
+def test_attach_draft_without_a_usable_model(outcome):
+    scheduler = SimpleNamespace(set_specprefill_draft_model=MagicMock())
+    engine = SimpleNamespace(
+        specprefill_failed_draft=None,
+        _model_settings=ModelSettings(),
+        _trust_remote_code=False,
+        _engine=SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler)),
+    )
+
+    def load(*_args):
+        if outcome == "failed":
+            raise OSError("no such draft")
+        engine._engine = None
+
+    with patch.object(draft_workflow, "_load_draft", side_effect=load):
+        draft_workflow.attach_specprefill_draft(engine, "/draft")
+
+    scheduler.set_specprefill_draft_model.assert_not_called()
+    assert engine.specprefill_failed_draft == (
+        "/draft" if outcome == "failed" else None
+    )

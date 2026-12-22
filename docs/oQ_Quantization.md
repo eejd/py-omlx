@@ -1,204 +1,168 @@
-# oQ: oMLX Universal Dynamic Quantization
+# oQ: oMLX Quantization
 
-Quantization should not be exclusive to any particular inference server. oQ produces standard mlx-lm compatible models that work everywhere — oMLX, mlx-lm, and any app that supports MLX safetensors. No custom loader required.
+oQ makes a full-precision model smaller. It comes in three grades.
 
-**oQ is a data-driven mixed-precision quantization system for Apple Silicon.** Instead of assigning bits by fixed rules or tensor type, oQ measures each layer's actual quantization sensitivity through calibration and allocates bits where the data says they matter most.
+| Grade | Format | Runs in | Choose it for |
+|---|---|---|---|
+| oQ | MLX affine | oMLX, mlx-lm, mlx-vlm, other MLX apps | Quick builds, widest compatibility |
+| oQe (enhanced) | MLX affine, better rounding | Same as oQ | Better quality, still standard MLX |
+| oQh (high precision) | oQh trellis codes | oMLX only | Best quality per size at low bits |
 
-### Benchmarks (Qwen3.5-35B-A3B)
+- oQ and oQe are standard MLX models. Any MLX app can load them.
+- oQh is more accurate than oQe at the same size, most of all at 2 to 3.5 bits.
+- Only oMLX can run oQh.
 
-<table>
-<tr>
-<th rowspan="2">Benchmark</th><th rowspan="2">Samples</th>
-<th colspan="2" align="center">2-bit</th>
-<th colspan="2" align="center">3-bit</th>
-<th colspan="2" align="center">4-bit</th>
-</tr>
-<tr>
-<th>mlx-lm</th><th>oQ</th>
-<th>mlx-lm</th><th>oQ</th>
-<th>mlx-lm</th><th>oQ</th>
-</tr>
-<tr><td>MMLU</td><td>300</td><td>14.0%</td><td><b>64.0%</b></td><td>76.3%</td><td><b>85.0%</b></td><td>79.7%</td><td><b>83.3%</b></td></tr>
-<tr><td>TRUTHFULQA</td><td>300</td><td>17.0%</td><td><b>80.0%</b></td><td>81.7%</td><td><b>86.7%</b></td><td>87.7%</td><td><b>88.0%</b></td></tr>
-<tr><td>HUMANEVAL</td><td>164 (full)</td><td>0.0%</td><td><b>78.0%</b></td><td>84.8%</td><td><b>86.6%</b></td><td><b>87.2%</b></td><td>85.4%</td></tr>
-<tr><td>MBPP</td><td>300</td><td>0.3%</td><td><b>63.3%</b></td><td>69.0%</td><td><b>72.0%</b></td><td>71.7%</td><td><b>74.3%</b></td></tr>
-</table>
+All grades are mixed precision. oQ measures each layer and gives more bits to the layers that need them. The total size stays close to the level you pick.
 
-## Quantization Levels
+## Quick start
 
-| Level | Base Bits | Target bpw | Description |
-|-------|-----------|------------|-------------|
-| oQ2 | 2 | ~2.9 | Extreme compression |
-| oQ2.5 | 2 | ~3.2 | Code-preserving routed down-projection boosts |
-| oQ2.7 | 2 | ~3.3 | Higher-budget code-preserving routed boosts |
-| oQ3 | 3 | ~3.5 | Balanced |
-| oQ3.5 | 3 | ~3.8 | Quality balanced |
-| oQ4 | 4 | ~4.6 | Recommended |
-| oQ5 | 5 | ~5.5 | High quality |
-| oQ6 | 6 | ~6.5 | Near-lossless |
-| oQ8 | 8 | ~8.6 | Near-lossless |
+1. Open the admin dashboard and go to **Models > oQ Quantization**.
+2. Pick a **Source Model** and an **oQ Level**.
+3. Pick a **Precision**: oQ, oQe or oQh. oQe is the default. oQh shows only for models that support it.
+4. Press **Start**. The queue shows progress and time left.
 
-Base format is affine quantization (group_size=64) for all levels except 8-bit, which uses mxfp8 (group_size=32).
+The output goes to your model directory, for example `Qwen3.5-9B-oQ4e`. Start with **oQ4e** for most models. For low bits, use oQh if your model supports it.
 
-oQ and oQ+ share the same levels. oQ+ adds GPTQ-based weight optimization before quantization.
+## Levels
 
-## Pipeline
+| Level | Bits per weight | When to use |
+|---|---|---|
+| oQ2 | about 2.8 to 3.0 | Very large MoE models |
+| oQ2.5 | about 3.1 to 3.3 | Large MoE models |
+| oQ2.7 | about 3.25 to 3.35 | oQ2.5 with more 3-bit experts |
+| oQ3 | about 3.6 to 3.8 | Tight memory |
+| oQ3.5 | about 3.8 to 4.0 | oQ3 with 4-bit expert down projections |
+| oQ4 | about 4.7 to 4.8 | Recommended default |
+| oQ5 | about 5.5 to 5.7 | Higher quality |
+| oQ6 | about 6.5 to 6.7 | Very close to the original |
+| oQ8 | about 8.5 | Everything at 8-bit |
 
-### oQ+ (Enhanced)
+Size in GB is about parameters × bits per weight ÷ 8. A 9B model at oQ4 is about 5.6 GB. Use the 2-bit levels for large MoE models. Start dense models at oQ3 or higher.
 
-```
-1. Load model (full)
-2. Measure per-layer sensitivity (relative MSE)
-3. Build budget plan (sensitivity-driven bit allocation)
-4. GPTQ weight optimization (all quantizable weights)
-5. Quantize with mixed-precision predicate
-6. Save
-```
+## How it works
 
-The GPTQ step uses Hessian-based error compensation to optimize rounding decisions for every quantizable weight in the model. For MoE models, this includes all routed expert weights (typically 90%+ of total parameters), which are processed using a batched algorithm that handles all experts in a layer simultaneously.
+1. Reads the model one tensor at a time.
+2. Measures how much the bits it plans for each layer change the model's next-token predictions.
+3. Plans the bits. Sensitive tensors get extra bits.
+4. Rounds and writes each tensor.
 
-### oQ (Streaming)
+**oQe** rounds more carefully:
 
-```
-1. Load tensors via mmap
-2. Apply model sanitize
-3. Measure per-layer sensitivity (temporary model load)
-4. Build budget plan
-5. Per-tensor quantize + shard flush
-6. Save config + tokenizer
-```
+- It finds which input channels matter most (an imatrix).
+- It picks scales that keep those channels accurate.
+- It refits the scales by least squares.
+- After writing, it checks each layer's output and fixes a few values.
 
-## Bit Allocation
+The imatrix is saved in `.oqe_imatrix` and reused by later builds. On an M3 Ultra, Qwen3.5-9B takes about 7 minutes.
 
-### Mandatory Protection (Always Applied)
+**oQh** uses the same bit plan but stores weights as trellis codes:
 
-| Tensor | Treatment |
-|--------|-----------|
-| lm_head | 8-bit (within budget) |
-| MoE router | 8-bit |
-| shared_expert_gate | 8-bit |
-| Vision encoder | fp16 |
-| SSM state params | fp32 |
+- It rotates each layer's input and output with Hadamard transforms.
+- A GPU search turns each 16 x 16 tile into a short bit stream.
+- Each tile's error is carried into the next tiles.
+- Each planned width maps to a code of the same size, from 2 to 6 bits.
+- Tensors planned at 8-bit become 6-bit codes. The saved bytes go to sensitive layers.
 
-### Sensitivity-Driven Allocation (oQ2-oQ6)
+The file stays the size of the plan. Building takes longer than oQe, under an hour for Qwen3.5-9B on an M5 Ultra.
 
-This is the core differentiator of oQ. Instead of fixed tier systems that assign bits by tensor type, oQ runs actual calibration inference through the model and measures where quantization error hurts the most:
+### What gets protected
 
-```
-sensitivity = MSE(float_output, quantized_output) / mean(float_output²)
-```
+- Output head and embeddings: 8-bit when the budget allows.
+- MoE routers and norms: full precision.
+- Shared-expert gates: 8-bit.
+- Vision and audio encoders: not quantized.
+- Routed experts: base bits. Some levels lift them by one bit.
+- MTP heads (with **Preserve MTP weights**): kept at 4-bit or more.
 
-Normalizing by output magnitude prevents later layers from appearing artificially sensitive due to residual accumulation.
+### Calibration data
 
-The sensitivity score determines the boost tier:
+All calibration data ships with oMLX. Nothing is downloaded. It covers code, chat, tool calling, reasoning, and English, Korean, Chinese, Japanese, German, French and Spanish text. Sampling uses a fixed seed, so runs are repeatable.
 
-| Sensitivity Ratio | Boost | Example (oQ4) |
-|-------------------|-------|---------------|
-| Top (≥50% of max) | base+4 | 4 → 8 bit |
-| High (≥20% of max) | base+2 | 4 → 6 bit |
-| Moderate (<20%) | base+1 | 4 → 5 bit |
+## oQh
 
-Boosts apply only to non-expert tensors. Routed experts (93-98% of MoE params) stay at base bits — not by rule, but because their byte cost relative to quality gain makes them poor candidates in the budget optimization.
+oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, handles them:
 
-The budget plan ensures total bpw stays within the target and hard cap for each level. The result is that every model gets a different bit allocation tailored to its specific layer sensitivities, rather than a one-size-fits-all profile.
+- A Metal tile search encodes the weights.
+- Metal kernels decode them in decode, prefill and MoE.
+- Qwen4, GLM-5.3 and DeepSeek V4.1 keep fused fast paths.
 
-### Minimal Protection (oQ8)
+The code types follow the FITQ specification.
 
-No budget plan. Position-based heuristics only:
+- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini and RecursiveSI Flint.
+- **Flint:** oQh encodes the routed experts. The dense layers, router and shared experts use the ordinary oQ plan. MoE expert offload supports Flint oQ, oQe and oQh v2 builds.
+- **Other models:** oQh stops with an error that names the model type.
+- **What changes:** every decoder linear the kernels can take, attention and experts alike.
+- **What stays:** embeddings, the output head, routers, norms, MTP heads and a few odd-shaped tensors.
+- **Levels:** oQh goes up to oQ6h. At oQ8 every target would take affine 8-bit anyway, so oQ8 builds use oQe.
+- **Spare bytes:** when targets reach the top trellis code with bytes to spare, as at oQ6h, those bytes turn whole blocks into 8-bit, affine or the source's own 8-bit format. Attention blocks go first, then the MoE blocks of the most sensitive layers.
+- **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
+- **Inkling 2 Mini:** only the routed experts change. From oQ4 up, the experts the release ships in NVFP4 stay as they are.
+- [MoE expert offload](experimental/MoE_Expert_Offload.md#supported-models) supports oQh v2 builds with trellis experts, including Qwen4 builds with affine expert layers and Inkling 2 builds with NVFP4 expert layers.
+- **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill and cluster tensor parallel.
+- **Older builds:** oQh version 1 models still load.
 
-- lm_head: 6-bit
-- SSM output: 8-bit
-- Embedding: base+2
-- Sensitive layers (first/last 12.5%): base+1
-- Everything else: base
+| Model | Level | Size | oQh v1 KL | oQh KL |
+|---|---|---|---|---|
+| Qwen3.5-9B | oQ2.5 | 3.8 GB | 0.118 | 0.061 |
 
-## GPTQ Weight Optimization
+KL divergence from the original on general text (FLORES). Lower is better. Same plan and size.
 
-oQ+ uses an optimized implementation of GPTQ (Frantar et al., [arXiv:2210.17323](https://arxiv.org/abs/2210.17323)) to improve quantization quality without changing the output format or inference speed.
+## Options
 
-### How It Works
+| Option | What it does |
+|---|---|
+| oQ Level | Size and quality level |
+| Precision | oQ, oQe (default) or oQh. oQh runs only in oMLX |
+| Text Only | Drops the vision encoder |
+| Preserve MTP weights | Keeps MTP heads for Lightning MTP. On by default when the model has them. Adds `-mtp` |
+| Keep original Engram tables | DeepSeek V4.1 and Qwen4 (qwen4_exp/qwen4_moe). Keeps the Engram tables, or the Qwen4 n-gram PLE table, at original precision. Adds `-ngram` |
+| Combine other model's MTP head | Adds an MTP head from another checkpoint of the same model |
+| Non-quant weight dtype | bfloat16 (default) or float16. float16 adds `-fp16` |
+| Sensitivity Model | Measures on a quantized copy. Uses about 4x less memory |
+| Reuse imatrix cache, Imatrix cache path | Where the imatrix is saved and reused |
+| Calibration samples, Sequence length | How much text oQe uses |
+| Strict imatrix coverage | Stops if a tensor has no imatrix entry |
 
-Standard quantization rounds each weight to the nearest quantization grid point. GPTQ takes a smarter approach: it processes weights column by column, and when rounding one column introduces error, it adjusts the remaining columns to compensate. The adjustment direction is guided by the inverse Hessian of the calibration inputs, which captures how each weight column affects the layer's output.
+Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text requests. The exported model advertises text input only.
 
-```
-For each column i:
-    q[i] = round_to_grid(w[i])
-    error = (w[i] - q[i]) / H_inv[i, i]
-    w[i+1:] -= error * H_inv[i, i+1:]    # compensate remaining columns
-```
+## Memory and disk
 
-The result is the same 4-bit quantized format — identical structure, identical inference speed — but with rounding decisions that minimize actual output error rather than per-element error.
+- Writing needs little memory. Tensors are handled one at a time.
+- Calibration needs the model in memory.
+- If the model does not fit, oQ calibrates on a temporary 4-bit copy. This needs extra disk space while it runs.
+- MiniMax M3 and Qwen4-Exp calibrate one layer at a time.
+- If the model does not fit, some models skip oQe's output check. `oq_imatrix_report.json` records it.
 
-### MoE Batched Processing
+## Supported models
 
-In MoE models, routed experts make up 90%+ of all parameters. Processing them one at a time would take hours. oQ solves this with batched expert GPTQ: all experts in a layer share the same Hessian (since they receive the same input hidden states), so the column-by-column optimization can run on all experts simultaneously as a single batched operation.
+oQ works with models that mlx-lm or mlx-vlm can load. The source must be the original BF16, FP16, FP8, MXFP8 or Gemma 4 QAT checkpoint. Already quantized MLX models do not work.
 
-For Qwen3.5-35B-A3B (256 experts × 40 layers):
-- Per-expert sequential: ~90 minutes
-- Batched: **~6 minutes** (15x speedup, identical results)
+- **DeepSeek V4.1:** oQ3, oQ3e, oQ4 and oQ4e, bfloat16 output. oQ4 keeps the original FP4 and FP8 projections.
+- **DeepSeek V4:** no float16 output.
+- **Muse Spark Open:** uses mlx-lm's layout and keeps the LM head in BF16. NVFP4 experts stay as they are at oQ4 and above.
+- **Inkling 2 with a DSpark drafter:** the drafter is always kept.
 
-### Calibration-Aware Bits
+## Benchmarks
 
-The GPTQ optimization uses the actual target bits assigned by the sensitivity budget plan. If a tensor is boosted to 6-bit, the error compensation optimizes for 6-bit quantization boundaries — not the base 4-bit. This eliminates the mismatch between optimization and final quantization.
+Greedy decoding, thinking off. oQe with the least-squares refit ([#4385](https://github.com/jundot/omlx/pull/4385)). MMLU, Winogrande, MBPP and GSM8K, 1,900 questions:
 
-### Weight Integrity
+| Model | Original | oQ3e | oQ4e |
+|---|---|---|---|
+| Qwen3.5-9B | 76.53 (18 GB) | 73.79 (4.6 GB) | 77.05 (5.6 GB) |
+| Qwen3.6-35B-A3B | 82.68 (67 GB) | 82.68 (16 GB) | 83.05 (20 GB) |
 
-Unlike smoothing-based methods that modify normalization weights to redistribute quantization difficulty, oQ's GPTQ implementation only adjusts the rounding of weights that will be quantized. Non-quantized weights (norms, biases) remain untouched, preserving the model's original computation graph.
+oQ and oQe against uniform 4-bit, before the refit ([#2057](https://github.com/jundot/omlx/pull/2057)). MMLU, Winogrande and MBPP, 1,600 questions:
 
-## Streaming Quantization
-
-For large models (70B+), the streaming path processes tensors one at a time via safetensors mmap.
-
-- No full model instantiation.
-- Shards flushed at 5 GB boundary.
-- Non-quantized float32 weights cast to bfloat16 for inference parity.
-- Calibration uses the smaller of live system memory and the recommended Metal
-  working set. Checkpoints above 75% of that capacity use a temporary uniform
-  4-bit proxy; the remaining 25% is reserved proportionally on 16/32/64 GB
-  systems for model execution and imatrix capture.
-- The proxy is validated against the same live limit before calibration, and
-  oQe micro-batches shrink to one sample when headroom is limited.
-
-## Calibration Data
-
-Built-in calibration dataset shipped with oQ. No download required.
-
-600 samples across 7 categories, ~726 KB total:
-
-| Category | Samples | Composition |
-|----------|---------|-------------|
-| code | 200 | Python classes, imports, JS snippets (avg 26 lines) |
-| en | 150 | Wikipedia + C4 web text + OpenOrca conversations |
-| ko | 60 | Wikipedia |
-| zh | 50 | Wikipedia |
-| ja | 60 | Wikipedia |
-| tool_calling | 40 | Function call patterns |
-| reasoning | 40 | GSM8K, chain-of-thought |
-
-Code samples include real-world patterns (class definitions, import chains, multi-language) rather than benchmark-only code. Reasoning category covers mathematical and step-by-step inference, which is absent from typical calibration sets.
-
-## Supported Models
-
-### Enhanced Path (oQ+)
-
-| Architecture | GPTQ Optimization | Notes |
-|-------------|-------------------|-------|
-| Qwen3.5 MoE (hybrid attn) | Full (batched experts) | Validated with benchmarks |
-| Qwen3.5 dense (hybrid attn) | Full | Same hybrid handling |
-| MiniMax-M2.5 MoE | Full | Per-expert dense GPTQ |
-| GLM MoE | Full | Fused expert support |
-| Step-3.5 MoE | Full | `moe.*_proj` fused support |
-| Nemotron-Cascade MoE | Full | Per-expert dense GPTQ |
-| Llama, Mistral, dense models | Full | Standard layer structure |
-| VLM models | Full (text) | Vision weights kept fp16 |
-
-### Streaming Path (oQ)
-
-All models supported by mlx-lm/mlx-vlm. No architecture restrictions.
-Source checkpoints may use BF16/FP16 or reconstructable floating-point block
-formats, including native FP8 and MXFP8. oQ restores FP8/MXFP8 weight semantics
-from the checkpoint scales before applying the selected oQ or oQe format.
+| Model | Original | mlx-lm 4-bit | oQ4 | oQ4e |
+|---|---|---|---|---|
+| gemma-4-26B-A4B-it | 82.75 | 79.88 (15.4 GB) | 80.06 (15.8 GB) | 81.62 (15.8 GB) |
+| Qwen3.5-9B | 74.25 | 70.12 (6.0 GB) | 70.31 (6.1 GB) | 72.38 (6.1 GB) |
+| Qwen3.6-35B-A3B | 80.44 | 81.00 (19.5 GB) | 80.75 (21.1 GB) | 81.00 (21.1 GB) |
 
 ## Acknowledgments
 
-oQ's weight optimization is based on the GPTQ algorithm by Frantar et al. The batched expert processing and MoE-aware Hessian sharing are oQ-specific optimizations. Sensitivity-driven budget allocation was inspired by approaches in [llm-compressor](https://github.com/vllm-project/llm-compressor) and [GGUF K-quants](https://github.com/ggml-org/llama.cpp).
+- The imatrix follows llama.cpp.
+- The least-squares refit was prompted by @tacos8me's m5-ultra project.
+- The output check follows the Flip-Refinement step of [MACaQ](https://arxiv.org/abs/2611.10649) (Huawei Computing Systems Lab).
+- oQh builds on QTIP's trellis quantization for LLMs.
+- oQh code types follow the [FITQ](https://github.com/Morrowmake/fitq) spec by Morrowmake (CC BY 4.0). Its tile search rules and rounding are adapted from the FITQ converter (Apache-2.0) and rewritten for Metal.

@@ -13,7 +13,9 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -409,9 +411,9 @@ def _write_engine_commits(omlx_pkg_dir: Path):
 
     repo_urls = {
         "mlx-lm": "https://github.com/ml-explore/mlx-lm",
-        "mlx-vlm": "https://github.com/Blaizzy/mlx-vlm",
+        "mlx-vlm": "https://github.com/Neywa-Labs/mlx-vlm",
         "mlx-embeddings": "https://github.com/Blaizzy/mlx-embeddings",
-        "mlx-audio": "https://github.com/Blaizzy/mlx-audio",
+        "mlx-audio": "https://github.com/Neywa-Labs/mlx-audio",
     }
 
     commits = {}
@@ -430,6 +432,31 @@ def _write_engine_commits(omlx_pkg_dir: Path):
         commits_file = omlx_pkg_dir / "_engine_commits.json"
         commits_file.write_text(json.dumps(commits, indent=2) + "\n")
         print(f"  Generated _engine_commits.json: {list(commits.keys())}")
+
+
+_MACOS_WHEEL_TAG_RE = re.compile(r"^Tag: \S+-macosx_(\d+)_(\d+)_\S+$", re.M)
+
+
+def sync_bundle_min_macos_version(info_plist: Path, site_packages: Path) -> str:
+    with info_plist.open("rb") as f:
+        current = plistlib.load(f)["LSMinimumSystemVersion"]
+    versions = [tuple(int(p) for p in current.split("."))]
+    for pattern in ("mlx-*.dist-info/WHEEL", "mlx_metal-*.dist-info/WHEEL"):
+        for wheel in site_packages.glob(pattern):
+            tags = _MACOS_WHEEL_TAG_RE.findall(wheel.read_text())
+            if tags:
+                versions.append(min((int(a), int(b)) for a, b in tags))
+    version = ".".join(str(p) for p in max(versions))
+    subprocess.run(
+        [
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            f"Set :LSMinimumSystemVersion {version}",
+            str(info_plist),
+        ],
+        check=True,
+    )
+    return version
 
 
 # Maps each venvstacks layer name to the pyproject.toml sections whose
@@ -628,8 +655,8 @@ def _venvstacks_driver() -> list[str]:
         return ["venvstacks"]
     print(
         "  ✗ No venvstacks driver found. Install with one of:\n"
-        "      pip install -e \".[dev]\"     (pip-managed venv)\n"
-        "      uv sync --dev                (uv-managed venv)\n"
+        "      pip install -e . --group dev (pip-managed venv, pip 25.1+)\n"
+        "      uv sync                      (uv-managed venv)\n"
         "      pipx install venvstacks       (host-global tool)",
         file=sys.stderr,
     )
@@ -730,7 +757,7 @@ def build_venvstacks():
 
 
 # mlx-audio git commit — aligned with pyproject.toml [audio] extra
-_MLX_AUDIO_GIT = "git+https://github.com/Blaizzy/mlx-audio@49596ac8b69b9ed377db311a73df838795f38a3d"
+_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56"
 
 
 def _install_mlx_audio(export_dir: Path):
@@ -770,10 +797,6 @@ def _install_mlx_audio(export_dir: Path):
     print("  ✓ mlx-audio installed")
 
 
-# paroquant version — keep in sync with pyproject.toml [paroquant] extra
-_PAROQUANT_VERSION = "0.1.14"
-
-
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
     print("\n  Building paroquant wheel...")
@@ -785,7 +808,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_PAROQUANT_VERSION}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -821,7 +844,7 @@ try:
     _XGRAMMAR_VERSION = _TARGET_XGRAMMAR_VERSIONS[0]
     _TVM_FFI_VERSION = _TARGET_TVM_FFI_VERSIONS[0]
 except Exception:  # pragma: no cover — build runs may not have omlx on path yet
-    _XGRAMMAR_VERSION = "0.2.3"
+    _XGRAMMAR_VERSION = "0.2.9"
     _TVM_FFI_VERSION = "0.1.11"
 
 
@@ -922,6 +945,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
+_SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
 
 
 def _install_spacy_model(export_dir: Path):
@@ -950,6 +974,11 @@ def _install_spacy_model(export_dir: Path):
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
         print(f"  ✓ {_SPACY_MODEL} installed")
@@ -958,13 +987,13 @@ def _install_spacy_model(export_dir: Path):
 
 
 # Packages to strip from the app bundle. These are transitive dependencies
-# pulled in by modelscope (datasets→pyarrow/pandas) and mlx-vlm (opencv)
-# but are NOT needed for inference at runtime. torch/sympy kept as safety
-# net in case any future dependency pulls them in transitively.
+# pulled in by modelscope (datasets→pyarrow/pandas) but are NOT needed for
+# inference at runtime. torch/sympy kept as safety net in case any future
+# dependency pulls them in transitively. OpenCV (from mlx-vlm) stays because
+# video input decodes frames with cv2.
 _STRIP_PACKAGES = [
     "torch",
     "sympy",           # torch dep (safety net)
-    "cv2",             # opencv-python, mlx-vlm only uses it for image loading (Pillow suffices)
     "pyarrow",         # datasets dep
     "pandas",          # datasets dep
     "datasets",        # modelscope dep, not used at inference
@@ -973,7 +1002,13 @@ _STRIP_PACKAGES = [
 
 # Prefixes for dist-info directories to remove alongside the packages above.
 _STRIP_DIST_PREFIXES = [
-    "torch-", "sympy-", "opencv_python-", "pyarrow-", "pandas-", "datasets-",
+    "torch-", "sympy-", "pyarrow-", "pandas-", "datasets-",
+]
+
+_JIEBA_DIRS_UNUSED_BY_MISAKI = [
+    "jieba/analyse",
+    "jieba/lac_small",
+    "jieba/posseg",
 ]
 
 
@@ -1007,10 +1042,17 @@ def _strip_unused_packages(export_dir: Path):
             saved += size
             print(f"    Removed {name} ({size / 1024 / 1024:.0f} MB)")
 
+    for rel in _JIEBA_DIRS_UNUSED_BY_MISAKI:
+        item = fw_site / rel
+        size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+        shutil.rmtree(item)
+        saved += size
+        print(f"    Removed {rel} ({size / 1024 / 1024:.0f} MB)")
+
     print(f"  ✓ Stripped {saved / 1024 / 1024:.0f} MB total")
 
     # venvstacks records native libraries in share/venv/dynlib as symlinks.
-    # Removing packages such as OpenCV and PyArrow leaves those links dangling,
+    # Removing packages such as PyArrow leaves those links dangling,
     # which makes codesign --verify reject the otherwise valid application
     # bundle. Prune only links whose targets disappeared during stripping.
     framework_dir = export_dir / "framework-mlx-base"
@@ -1098,6 +1140,12 @@ def main():
                         help="Write _engine_commits.json into the given "
                              "staged omlx package directory and exit. "
                              "`build.sh` uses this after copying Resources/omlx.")
+    parser.add_argument("--sync-min-macos-version",
+                        nargs=2,
+                        metavar=("INFO_PLIST", "SITE_PACKAGES"),
+                        help="Sync LSMinimumSystemVersion in INFO_PLIST with "
+                             "embedded mlx/mlx-metal wheels in SITE_PACKAGES "
+                             "and print the resolved version.")
     parser.add_argument("--macos-target",
                         help="Target macOS version for mlx/mlx-metal wheels "
                              "(e.g. 26.0). Downloads platform-specific wheels "
@@ -1110,6 +1158,15 @@ def main():
 
     if args.write_engine_commits:
         _write_engine_commits(Path(args.write_engine_commits))
+        return
+
+    if args.sync_min_macos_version:
+        info_plist_arg, site_packages_arg = args.sync_min_macos_version
+        print(
+            sync_bundle_min_macos_version(
+                Path(info_plist_arg), Path(site_packages_arg)
+            )
+        )
         return
 
     print(f"Building {APP_NAME} v{VERSION}")

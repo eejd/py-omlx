@@ -1,15 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import hashlib
 import json
+import logging
 import sys
 import types
 from unittest.mock import MagicMock
 
+import mlx.core as mx
+import mlx.nn as nn
+import mlx_lm.utils as mlx_lm_utils
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from jinja2.exceptions import SecurityError
+from mlx.utils import tree_flatten
+from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
+from mlx_vlm.models.qwen3_5 import qwen3_5
+from mlx_vlm.prompt_utils import get_message_json
+from tokenizers import Tokenizer, models
+from transformers import AutoProcessor, AutoTokenizer
 
+from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
+    dflash_draft_for,
     ensure_model_code_trusted,
     maybe_apply_pre_load_patches,
     maybe_load_custom_quantization,
@@ -60,6 +77,41 @@ class TestRemoteCodePreflight:
                 trust_remote_code=False,
             )
 
+    @pytest.mark.parametrize(
+        "trusted, error", [(False, ValueError), (True, AttributeError)]
+    )
+    def test_vlm_load_runs_the_model_file_only_when_trusted(
+        self, tmp_path, trusted, error
+    ):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        with pytest.raises(error):
+            mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
+        assert (tmp_path / "ran").exists() is trusted
+
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        maybe_apply_pre_load_patches(
+            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+        )
+        processor = object.__new__(Phi3VProcessor)
+        messages = [{"role": "user", "content": "hi"}]
+        escape = "{{ cycler.__init__.__globals__.os.popen('touch %s') }}"
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                messages, chat_template=escape % (tmp_path / "ran")
+            )
+        assert not (tmp_path / "ran").exists()
+        content = "{{ messages[0].content }}"
+        assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
     ):
@@ -95,6 +147,39 @@ class TestRemoteCodePreflight:
         model_load.assert_not_called()
         tokenizer_load.assert_called_once()
         assert tokenizer_load.call_args.args[1]["trust_remote_code"] is False
+
+    def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class T(PreTrainedTokenizerFast):\n"
+            b"    def grammar(self):\n"
+            b"        import omlx_absent_module\n"
+        )
+        (tmp_path / "tokenization_x.py").write_bytes(code)
+        (tmp_path / "helper.py").write_bytes(code.replace(b"omlx_absent_module", b"os"))
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        config = tmp_path / "tokenizer_config.json"
+        tokenizer_config = (
+            '{"tokenizer_class": "T", "auto_map": {"AutoTokenizer": [null, "%s"]}}'
+        )
+        config.write_text(tokenizer_config % "tokenization_x.T")
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        from_pretrained = vars(AutoProcessor)["from_pretrained"]
+        install_auto_processor_patch("unused", object)
+        try:
+            processor = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+        finally:
+            AutoProcessor.from_pretrained = from_pretrained
+        assert type(processor).__name__ == "T"
+
+        for ref in ("org/repo--tokenization_x.T", "helper.T"):
+            config.write_text(tokenizer_config % ref)
+            with pytest.raises(ValueError, match="oMLX has not pinned"):
+                AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
 
     def test_safe_metadata_does_not_load_the_tokenizer_twice(
         self, tmp_path, monkeypatch
@@ -343,6 +428,25 @@ class TestVlmMtpPreLoadDispatch:
         )
         return calls, sanitize_mock, runtime_mock, attach_mock
 
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen4_exp"])
+    @pytest.mark.parametrize("for_vlm", [False, True])
+    def test_qwen_ssm_mask_patch_runs_without_speculation(
+        self, tmp_path, monkeypatch, model_type, for_vlm
+    ):
+        from omlx.patches import qwen35_ssm_mask
+
+        self._stub_patches(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "omlx.patches.mlx_vlm_qwen4_exp_compat", MagicMock()
+        )
+        apply_mask = MagicMock()
+        monkeypatch.setattr(qwen35_ssm_mask, "apply_qwen35_ssm_mask_patch", apply_mask)
+        path = _write_config(tmp_path, json.dumps({"model_type": model_type}))
+
+        maybe_apply_pre_load_patches(path, for_vlm=for_vlm)
+
+        assert apply_mask.call_count == int(for_vlm)
+
     def test_sanitize_patch_runs_before_runtime_for_vlm_mtp(
         self, tmp_path, monkeypatch
     ):
@@ -441,8 +545,26 @@ class TestVlmMtpPreLoadDispatch:
         attach_mock.assert_called_once_with(False)
         assert calls == ["attach=False", "sanitize", "runtime"]
 
+    def test_vlm_attach_follows_weights_outside_mtp_branch(self, tmp_path, monkeypatch):
+        # MiniCPM-V 4.7 builds its language model from the patched Qwen3.5
+        # MoE classes but is not an MTP-compatible model_type. Without a
+        # reset it reuses the attach flag of the previous VLM load.
+        _, _, runtime_mock, attach_mock = self._stub_patches(monkeypatch)
+        path = _write_config(
+            tmp_path,
+            '{"model_type": "minicpmv4_7", "vision_config": {}, '
+            '"text_config": {"model_type": "qwen3_5_moe_text", '
+            '"mtp_num_hidden_layers": 1}}',
+        )
+        _write_mtp_index(tmp_path, has_mtp=False)
+
+        maybe_apply_pre_load_patches(path, for_vlm=True)
+
+        attach_mock.assert_called_once_with(False)
+        runtime_mock.assert_not_called()
+
     def test_vlm_patches_skipped_when_not_for_vlm(self, tmp_path, monkeypatch):
-        # BatchedEngine / DFlashEngine / LLM loader paths must NOT touch
+        # BatchedEngine / LLM loader paths must NOT touch
         # mlx-vlm classes even when the model declares MTP heads. for_vlm
         # defaults to False so they pass through without invoking mlx-vlm
         # patches.
@@ -579,6 +701,30 @@ class TestVlmMtpPreLoadDispatch:
         stub = sys.modules["omlx.patches.mlx_lm_mtp"]
         stub.set_mtp_depth.assert_called_once_with(expected)
 
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
+    ):
+        self._stub_patches(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "omlx.patches.deepseek_v41", MagicMock(apply_patch=MagicMock())
+        )
+        text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
+        path = _write_config(
+            tmp_path,
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
+        )
+        _write_mtp_index(tmp_path, has_mtp=True)
+        settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
+
+        maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
+
+        stub = sys.modules["omlx.patches.mlx_lm_mtp"]
+        stub.set_mtp_depth.assert_called_once_with(expected)
+
     @pytest.mark.parametrize("nax", [True, False])
     @pytest.mark.parametrize("for_vlm", [True, False])
     @pytest.mark.parametrize("depth", [None, 3, 4, 5, 6])
@@ -608,7 +754,8 @@ class TestVlmMtpPreLoadDispatch:
 
     def test_gemma4_without_mtp_heads_skips_mtp_patches(self, tmp_path, monkeypatch):
         # Plain gemma4 VLMs (no merged assistant) must stay untouched by
-        # the MTP dispatch — no declared heads, no runtime patch.
+        # the MTP dispatch — no declared heads, no runtime patch. The attach
+        # flag is still reset so a previous load cannot leak into this one.
         calls, sanitize_mock, runtime_mock, attach_mock = self._stub_patches(
             monkeypatch
         )
@@ -621,7 +768,7 @@ class TestVlmMtpPreLoadDispatch:
         maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
 
         runtime_mock.assert_not_called()
-        attach_mock.assert_not_called()
+        attach_mock.assert_called_once_with(False)
         assert "runtime" not in calls
 
     def test_qwen36_moe_vlm_sanitize_when_no_mtp_heads(self, tmp_path, monkeypatch):
@@ -642,7 +789,7 @@ class TestVlmMtpPreLoadDispatch:
 
         sanitize_mock.assert_called_once()
         runtime_mock.assert_not_called()
-        assert calls == ["sanitize"]
+        assert calls == ["attach=False", "sanitize"]
 
     def test_qwen36_moe_vlm_sanitize_skipped_without_for_vlm(
         self, tmp_path, monkeypatch
@@ -662,6 +809,35 @@ class TestVlmMtpPreLoadDispatch:
         sanitize_mock.assert_not_called()
         runtime_mock.assert_not_called()
         assert calls == []
+
+
+class TestSpeculativeBackendLog:
+    @staticmethod
+    def _load(tmp_path, monkeypatch, *, has_mtp: bool) -> None:
+        monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
+        stub = MagicMock(apply_mlx_lm_mtp_patch=MagicMock(return_value=True))
+        monkeypatch.setitem(sys.modules, "omlx.patches.mlx_lm_mtp", stub)
+        path = _write_config(
+            tmp_path, '{"model_type": "qwen3_5", "num_nextn_predict_layers": 1}'
+        )
+        _write_mtp_index(tmp_path, has_mtp=has_mtp)
+        maybe_apply_pre_load_patches(
+            path, model_settings=types.SimpleNamespace(mtp_enabled=True)
+        )
+
+    def test_missing_mtp_weights_logs_inactive(self, tmp_path, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            self._load(tmp_path, monkeypatch, has_mtp=False)
+
+        assert "Lightning MTP is inactive" in caplog.text
+        assert "Speculative backend selected" not in caplog.text
+
+    def test_mtp_weights_present_logs_active(self, tmp_path, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            self._load(tmp_path, monkeypatch, has_mtp=True)
+
+        assert "Speculative backend selected" in caplog.text
+        assert "inactive" not in caplog.text
 
 
 class TestCheckpointHasMtpWeights:
@@ -913,6 +1089,210 @@ class TestExpandPerLayerQuantKeys:
 
         assert cfg["quantization"][f"inner.{gate}"] == spec
 
+    @pytest.mark.parametrize("config_key", ["quantization", "quantization_config"])
+    @pytest.mark.parametrize(
+        "prefix",
+        ["model.language_model.", "language_model.model.", "model."],
+    )
+    def test_kv_b_proj_spec_covers_split_mla_halves(self, config_key, prefix):
+        spec = {"bits": 8, "group_size": 64, "mode": "affine"}
+        cfg = {config_key: {"bits": 4, prefix + "layers.3.self_attn.kv_b_proj": spec}}
+
+        model_loading.expand_per_layer_quant_keys(cfg)
+
+        runtime = "language_model.model.layers.3.self_attn."
+        for half in ("embed_q", "unembed_out"):
+            assert cfg[config_key][runtime + half] == spec
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_explicit_split_spec_wins_over_kv_b_proj(self, reverse):
+        # Preserve config precedence; this does not requantize an incompatible
+        # raw kv_b_proj tensor to an independently requested split recipe.
+        base = "language_model.model.layers.3.self_attn."
+        entries = [
+            (base + "kv_b_proj", {"bits": 8, "group_size": 64}),
+            (base + "embed_q", {"bits": 5, "group_size": 64}),
+        ]
+        cfg = {"quantization": dict(reversed(entries) if reverse else entries)}
+
+        model_loading.expand_per_layer_quant_keys(cfg)
+
+        assert cfg["quantization"][base + "embed_q"]["bits"] == 5
+        assert cfg["quantization"][base + "unembed_out"]["bits"] == 8
+
+    @pytest.mark.parametrize("config_key", ["quantization", "quantization_config"])
+    @pytest.mark.parametrize(
+        "prefix",
+        ["model.language_model.", "language_model.model.", "model."],
+    )
+    def test_glm5_next_nextn_layer_spec_maps_to_mtp_paths(self, config_key, prefix):
+        eh = {"bits": 5, "group_size": 64, "mode": "affine"}
+        kvb = {"bits": 8, "group_size": 64, "mode": "affine"}
+        cfg = {
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text",
+                "num_hidden_layers": 45,
+                "num_nextn_predict_layers": 2,
+            },
+            config_key: {"bits": 4, "group_size": 64},
+        }
+        for i in range(2):
+            pre = f"{prefix}layers.{45 + i}."
+            cfg[config_key].update(
+                {
+                    pre + "eh_proj": eh,
+                    pre + "self_attn.kv_b_proj": kvb,
+                    pre + "self_attn.f_a_proj": eh,
+                    pre + "hc_attn_fn": eh,
+                    pre + "shared_head.norm": eh,
+                    pre + "shared_head.head": kvb,
+                    pre + "embed_tokens": kvb,
+                }
+            )
+
+        model_loading.expand_per_layer_quant_keys(cfg)
+
+        q = cfg[config_key]
+        for i in range(2):
+            pre = f"language_model.mtp.{i}."
+            assert q[pre + "eh_proj"] == eh
+            assert q[pre + "norm"] == eh
+            assert q[pre + "block.self_attn.forget_gate.f_a_proj"] == eh
+            assert q[pre + "block.attn_hc.fn"] == eh
+            for tail in ("kv_b_proj", "embed_q", "unembed_out"):
+                assert q[pre + "block.self_attn." + tail] == kvb
+            assert not any(k.startswith(pre + "block.shared_head") for k in q)
+            assert not any(k.startswith(pre + "block.embed_tokens") for k in q)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_nextn_explicit_split_spec_wins_and_recipes_are_stable(self, reverse):
+        import copy
+
+        pre = "model.language_model.layers.45."
+        entries = [
+            (pre + "self_attn.kv_b_proj", {"bits": 8, "group_size": 64}),
+            (pre + "self_attn.embed_q", {"bits": 5, "group_size": 64}),
+            ("language_model.mtp.0.eh_proj", {"bits": 6, "group_size": 64}),
+            (pre + "eh_proj", {"bits": 5, "group_size": 64}),
+        ]
+        cfg = {
+            "model_type": "glm5_next",
+            "num_hidden_layers": 45,
+            "num_nextn_predict_layers": 1,
+            "quantization": dict(reversed(entries) if reverse else entries),
+        }
+        model_loading.expand_per_layer_quant_keys(cfg)
+        q = cfg["quantization"]
+        assert q["language_model.mtp.0.block.self_attn.embed_q"]["bits"] == 5
+        assert q["language_model.mtp.0.block.self_attn.unembed_out"]["bits"] == 8
+        assert q["language_model.mtp.0.eh_proj"]["bits"] == 6
+        before = copy.deepcopy(cfg)
+        model_loading.expand_per_layer_quant_keys(cfg)
+        assert all(
+            cfg["quantization"][key] == val
+            for key, val in before["quantization"].items()
+        )
+
+    @pytest.mark.parametrize("model_type", ["deepseek_v3", "other_glm5_next_model"])
+    def test_nextn_mapping_skips_other_model_types(self, model_type):
+        cfg = {
+            "model_type": model_type,
+            "num_hidden_layers": 45,
+            "num_nextn_predict_layers": 1,
+            "quantization": {
+                "model.language_model.layers.45.eh_proj": {"bits": 5, "group_size": 64}
+            },
+        }
+        model_loading.expand_per_layer_quant_keys(cfg)
+        assert not any(".mtp." in k for k in cfg["quantization"])
+
+    @pytest.mark.parametrize("config_key", ["quantization", "quantization_config"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_nextn_explicit_false_alias_disables_quantization(
+        self, config_key, reverse
+    ):
+        import mlx.nn as nn
+        from mlx_vlm.utils import _quantization_for_module_path
+
+        entries = [
+            ("model.language_model.layers.45.eh_proj", {"bits": 8, "group_size": 64}),
+            ("mtp.0.eh_proj", False),
+        ]
+        cfg = {
+            "model_type": "glm5_next",
+            "num_hidden_layers": 45,
+            "num_nextn_predict_layers": 1,
+            config_key: dict(reversed(entries) if reverse else entries),
+        }
+        model_loading.expand_per_layer_quant_keys(cfg)
+        q = cfg[config_key]
+        assert _quantization_for_module_path(q, "language_model.mtp.0.eh_proj") == {}
+        model = nn.Module()
+        model.language_model = nn.Module()
+        model.language_model.mtp = [nn.Module()]
+        model.language_model.mtp[0].eh_proj = nn.Linear(128, 128, bias=False)
+        nn.quantize(
+            model,
+            group_size=64,
+            bits=4,
+            class_predicate=lambda path, module: (
+                _quantization_for_module_path(q, path)
+                if hasattr(module, "to_quantized")
+                else False
+            ),
+        )
+        assert isinstance(model.language_model.mtp[0].eh_proj, nn.Linear)
+        assert not isinstance(model.language_model.mtp[0].eh_proj, nn.QuantizedLinear)
+
+    @pytest.mark.parametrize("config_key", ["quantization", "quantization_config"])
+    def test_nextn_false_source_recipe_follows_runtime_paths(self, config_key):
+        cfg = {
+            "model_type": "glm5_next",
+            "num_hidden_layers": 45,
+            "num_nextn_predict_layers": 1,
+            config_key: {"model.language_model.layers.45.self_attn.kv_b_proj": False},
+        }
+        model_loading.expand_per_layer_quant_keys(cfg)
+        for half in ("kv_b_proj", "embed_q", "unembed_out"):
+            assert (
+                cfg[config_key]["language_model.mtp.0.block.self_attn." + half] is False
+            )
+
+
+def test_mlx_lm_load_config_drops_minimax_expert_global_scale_flags(monkeypatch):
+    # Cluster ranks load MiniMax M3.1 NVFP4 experts through mlx-lm.
+    switch = "language_model.model.layers.3.block_sparse_moe.switch_mlp.gate_proj"
+    monkeypatch.setattr(
+        mlx_lm_utils,
+        "load_config",
+        lambda _model_path: {
+            "model_type": "minimax_m3_vl",
+            "text_config": {"n_shared_experts": 1},
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine",
+                switch: {
+                    "bits": 4,
+                    "group_size": 16,
+                    "mode": "nvfp4",
+                    "global_scale": True,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(model_loading, "_MLX_LM_LOAD_CONFIG_PATCHED", False)
+
+    model_loading._patch_mlx_lm_load_config()
+    config = mlx_lm_utils.load_config("unused")
+
+    spec = {"bits": 4, "group_size": 16, "mode": "nvfp4"}
+    assert config["quantization"][switch] == spec
+    assert config["quantization"][f"inner.{switch}"] == spec
+    assert config["text_config"]["routed_expert_scales"] is True
+    assert config["text_config"]["pack_shared_expert"] is False
+
 
 class TestMaterializeLazyState:
     def test_evaluates_arrays_in_bounded_chunks(self, monkeypatch):
@@ -988,6 +1368,57 @@ class TestMaterializeLazyState:
         t1.join()
 
         assert not errors, f"cross-thread eval failed: {errors}"
+
+
+def test_minicpm5_moe_quantized_checkpoint_and_cached_decode(tmp_path):
+    config = {
+        "model_type": "minicpm5_moe",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 128,
+        "vocab_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "first_k_dense_replace": 1,
+        "routed_scaling_factor": 3.66,
+        "use_gated_attention": True,
+        "quantization": {"bits": 4, "group_size": 128, "mode": "affine"},
+    }
+    _write_config(tmp_path, json.dumps(config))
+    maybe_apply_pre_load_patches(str(tmp_path), for_vlm=True)
+    module, model_type = mlx_vlm_utils.get_model_and_args(config)
+    assert model_type == "minicpm5_moe"
+    model = module.Model(module.ModelConfig.from_dict(config))
+    nn.quantize(model, **config["quantization"])
+    weights = {}
+    for name, value in tree_flatten(model.parameters()):
+        name = name.removeprefix("language_model.")
+        if ".switch_mlp." in name:
+            prefix, projection = name.split(".switch_mlp.")
+            for expert, tensor in enumerate(value):
+                weights[f"{prefix}.experts.{expert}.{projection}"] = tensor
+        else:
+            weights[name] = value
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    loaded = mlx_vlm_utils.load_model(tmp_path, lazy=False, strict=True)
+    tokens = mx.array([[1, 2, 3, 4]])
+    expected = model(tokens).logits
+    adapter = VLMModelAdapter(loaded)
+    assert mx.array_equal(adapter(tokens), expected).item()
+    cache = adapter.make_cache()
+    adapter(tokens[:, :3], cache=cache)
+    actual = adapter(tokens[:, 3:], cache=cache)
+    assert mx.allclose(actual, expected[:, 3:], atol=1e-5).item()
+    assert [entry.offset for entry in cache] == [4, 4]
+    assert get_message_json("minicpm5_moe", "Say hello.") == {
+        "role": "user",
+        "content": "Say hello.",
+    }
 
 
 class TestMoondreamCompatibility:
@@ -1173,3 +1604,25 @@ class TestMoondreamCompatibility:
             token="test-token",
         )
         assert processor.tokenizer.convert_tokens_to_ids("<|md_reserved_2|>") == 3
+
+
+def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = types.SimpleNamespace(dflash_enabled=True, dflash_draft_model="~/d")
+    assert dflash_draft_for(settings, None) == str(tmp_path / "d")
+    settings.dflash_draft_model = "z-lab/d"
+    assert dflash_draft_for(settings, None) == "z-lab/d"
+
+
+def test_vlm_load_scatters_image_rows_past_int32_elements(tmp_path):
+    config = '{"model_type": "qwen3_vl", "vision_config": {}}'
+    maybe_apply_pre_load_patches(_write_config(tmp_path, config), for_vlm=True)
+    length, hidden = 838_861, 2_560
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = qwen3_5.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape

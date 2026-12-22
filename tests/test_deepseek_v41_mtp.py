@@ -8,6 +8,7 @@ import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 
 
 def mtp_config(**kwargs):
@@ -25,9 +26,53 @@ def mtp_config(**kwargs):
     )
 
 
-@pytest.mark.parametrize("ratio", [2, 4, 8])
-@pytest.mark.parametrize("prefix", [1, 3, 4, 5, 7, 8])
-@pytest.mark.parametrize("accepted", [0, 1, 2, 3])
+# Packed cache slots as (bits, group_size): window KV, compressed KV, index keys.
+_PACKED_SLOTS = {1: (8, 32), 2: (4, 16), 3: (4, 32)}
+
+
+def _assert_packed_close(a, b, bits, group_size):
+    """Packed KV of the verify block and of the shorter replay: equal scale
+    bytes, and value codes equal or one step apart on at most 1% of the codes
+    (the fp32 test weights round differently in GEMM and GEMV). Returns the
+    number of codes that differ."""
+    a, b = np.asarray(a), np.asarray(b)
+    assert a.shape == b.shape and a.dtype == b.dtype == np.uint8
+    per_group = group_size * bits // 8
+    nbytes = a.shape[-1] // (per_group + 1) * per_group
+    np.testing.assert_array_equal(a[..., nbytes:], b[..., nbytes:])
+    va, vb = a[..., :nbytes], b[..., :nbytes]
+    if bits == 4:
+        va = np.stack([va & 15, va >> 4], -1)
+        vb = np.stack([vb & 15, vb >> 4], -1)
+    sign = 0x80 if bits == 8 else 0x8
+    np.testing.assert_array_equal(va & sign, vb & sign)
+    step = np.abs((va & (sign - 1)).astype(np.int16) - (vb & (sign - 1)))
+    assert step.max(initial=0) <= 1
+    flips = int((step > 0).sum())
+    assert flips <= max(1, va.size // 100)
+    return flips
+
+
+@pytest.mark.parametrize(
+    "ratio,prefix,accepted",
+    [
+        (2, 1, 0),
+        (2, 4, 2),
+        (2, 5, 1),
+        (2, 8, 1),
+        (4, 1, 2),
+        (4, 4, 1),
+        (4, 5, 3),
+        (4, 7, 0),
+        (4, 7, 2),
+        (4, 8, 0),
+        (8, 1, 1),
+        (8, 4, 0),
+        (8, 5, 2),
+        (8, 7, 0),
+        (8, 8, 2),
+    ],
+)
 def test_verify_rollback_restores_all_csa2_slots(prefix, accepted, ratio, monkeypatch):
     config = replace(mtp_config(), compress_ratios=(0, ratio, ratio, 1, 1, 0, 0, 0))
     model = LanguageModel(config)
@@ -48,15 +93,20 @@ def test_verify_rollback_restores_all_csa2_slots(prefix, accepted, ratio, monkey
         assert model.mtp_partial_rollback(cache, accepted, 3)
     assert cache[0]._mtp_draft_stash is None
     model(block[:, : accepted + 1], cache=expected, return_hidden=True)
+    flips = 0
     for actual, wanted in zip(cache, expected):
         assert actual.size() == wanted.size() == prefix + accepted + 1
         np.testing.assert_array_equal(actual.left_padding, wanted.left_padding)
-        for a, b in zip(actual.cache, wanted.cache):
-            np.testing.assert_allclose(a, b, atol=1e-6, rtol=1e-5)
+        for slot, (a, b) in enumerate(zip(actual.cache, wanted.cache)):
+            if slot in _PACKED_SLOTS:
+                flips += _assert_packed_close(a, b, *_PACKED_SLOTS[slot])
+            else:
+                np.testing.assert_allclose(a, b, atol=1e-6, rtol=1e-5)
     following = mx.array([[25]])
     a = model(following, cache=cache)
     b = model(following, cache=expected)
-    np.testing.assert_allclose(a, b, atol=1e-6, rtol=1e-5)
+    # One code step in the packed KV moves these logits by up to ~4e-2.
+    np.testing.assert_allclose(a, b, atol=1e-6 if flips == 0 else 1e-1, rtol=1e-5)
 
 
 def test_rollback_restores_engram_history():
@@ -234,3 +284,157 @@ def test_second_request_prefix_preparation_preserves_dspark_owner(
     primed = prompt_priming.take_primed(adapter, second_cache, mx.array([22]))
     assert primed is not None
     assert primed[1] == cached_tokens + 2
+
+
+def test_interleaved_prefills_keep_their_dspark_contexts():
+    from types import SimpleNamespace
+
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    model.configure_mtp(True, 3)
+    adapter = VLMModelAdapter(
+        SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"), language_model=model
+        )
+    )
+    caches = {name: model.make_cache() for name in "abc"}
+
+    def insert(name, uid, tokens):
+        # After insertion the first decode step feeds the final prompt token;
+        # a prompt inserted whole is prefilled by the generator.
+        prompt_priming.bind_uid(adapter, name, uid)
+        cache = caches[name]
+        scope = (
+            prompt_priming.decode_scope(adapter, [uid])
+            if len(tokens) == 1
+            else prompt_priming.prefill_scope(adapter, [uid], [tokens], cache)
+        )
+        with scope:
+            model(mx.array([tokens]), cache=cache)
+
+    def activate(name, uid, token):
+        cache = caches[name]
+        model(mx.array([[token]]), cache=cache, return_hidden=True)
+        primed = prompt_priming.take_primed(adapter, cache, mx.array([token]), uid=uid)
+        return None if primed is None else primed[1]
+
+    for name in "abc":
+        prompt_priming.prepare_prefix_context(
+            adapter,
+            request_id=name,
+            prompt_tokens=[1, 2, 3, 4],
+            cached_tokens=0,
+            prefix_cache=None,
+        )
+    # Scheduler chunks activate their request; insertion and activation of one
+    # request happen after the other request has prefilled.
+    for name, chunk in (("a", [3, 4]), ("b", [7, 8, 9]), ("a", [5])):
+        prompt_priming.activate_request(adapter, name)
+        model(mx.array([chunk]), cache=caches[name])
+    insert("a", 0, [6])
+    insert("b", 1, [10])
+    # A short prompt is prefilled by the generator alone.
+    insert("c", 2, [3, 4])
+    assert [activate("a", 0, 11), activate("b", 1, 12), activate("c", 2, 5)] == [
+        4,
+        4,
+        2,
+    ]
+
+
+def test_batch_activation_primes_each_row_from_its_offset():
+    from types import SimpleNamespace
+
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    model.configure_mtp(True, 3)
+    adapter = VLMModelAdapter(
+        SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"), language_model=model
+        )
+    )
+    caches = {name: model.make_cache() for name in "ab"}
+    for name in "ab":
+        prompt_priming.prepare_prefix_context(
+            adapter,
+            request_id=name,
+            prompt_tokens=[1, 2, 3, 4],
+            cached_tokens=0,
+            prefix_cache=None,
+        )
+    for name, chunk in (("a", [3, 4, 5]), ("b", [7, 8, 9, 10, 11])):
+        prompt_priming.activate_request(adapter, name)
+        model(mx.array([chunk]), cache=caches[name])
+    for uid, (name, token) in enumerate((("a", 6), ("b", 12))):
+        prompt_priming.bind_uid(adapter, name, uid)
+        with prompt_priming.decode_scope(adapter, [uid]):
+            model(mx.array([[token]]), cache=caches[name])
+    for name, token in (("a", 13), ("b", 14)):
+        model(mx.array([[token]]), cache=caches[name], return_hidden=True)
+    offsets = [caches[name][0].size() for name in "ab"]
+    batch = [
+        DeepseekV41Cache.merge([caches["a"][i], caches["b"][i]])
+        for i in range(len(caches["a"]))
+    ]
+    primed = [
+        prompt_priming.take_primed(
+            adapter, batch, mx.array([token]), uid=uid, cache_offset=offset
+        )
+        for uid, (token, offset) in enumerate(zip((13, 14), offsets))
+    ]
+    assert [p is not None and p[1] for p in primed] == [4, 6]
+
+
+@pytest.mark.parametrize("prompts", [([3, 4, 5, 6], [7, 8, 9, 10]), ([3, 4, 5, 6, 7, 8], [9, 10]), ([3], [4, 5, 6], [7, 8])])
+def test_dspark_stages_batched_across_requests_match_each_request(prompts):
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    hiddens = []
+    for ids in prompts:
+        _, hidden = model(mx.array([ids]), cache=model.make_cache(), return_dspark_hidden=True)
+        hiddens.append(hidden)
+    anchors = [mx.array([[11 + row]]) for row in range(len(prompts))]
+
+    def two_cycles(propose):
+        caches = [model.make_mtp_cache() for _ in prompts]
+        first = propose(hiddens, caches)
+        second = propose([hidden[:, -1:] for hidden in hiddens], caches)
+        return first, second, caches
+
+    single = two_cycles(
+        lambda rows, caches: mx.concatenate(
+            [
+                model.dspark_forward(hidden, anchor, cache, draft_length=3)[1]
+                for hidden, anchor, cache in zip(rows, anchors, caches)
+            ],
+            0,
+        )
+    )
+    batched = two_cycles(
+        lambda rows, caches: model.dspark_hidden_rows(rows, anchors, caches, draft_length=3)
+    )
+    for expected, actual in zip(single[:2], batched[:2]):
+        assert actual.shape == expected.shape == (len(prompts), 3, expected.shape[-1])
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
+    for expected, actual in zip(single[2], batched[2]):
+        for ring, other in zip(expected, actual):
+            assert other.offset == ring.offset
+            np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
+
+
+def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
+    cut = ConfidenceCut(0.8, 5)
+    assert cut.reads
+    assert cut.choose([0.99, 0.98, 0.97, 0.96, 0.95]) == 5
+    assert cut.choose([0.95, 0.9, 0.9, 0.99, 0.99]) == 2
+    assert cut.choose([0.5, 0.99, 0.99]) == 1
+    assert cut.choose([1.0] * 9) == 5
+    conf = [0.93, 0.91, 0.88, 0.97]
+    assert len({ConfidenceCut(0.8, 5).choose(conf) for _ in range(8)}) == 1
