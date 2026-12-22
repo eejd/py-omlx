@@ -7,13 +7,13 @@ then the qwen35 guard revert (7b16a1bd), then this file. Not tagged. Upstream `m
 
 ## Fork patch disposition against v0.8.8
 
-| Fork commit(s) | Topic | Disposition on v0.8.8 | Evidence / status |
-|---|---|---|---|
-| `a61a49a7`, `cd40c395` | `topic/chat-template-no-double-bos` (#3) | kept, reworked: `template_owns_bos()` and `encode_rendered_prompt()` in `utils/tokenizer.py`; prefix-token cache kept | `test_utils_tokenizer`, `test_batched_engine`, `test_rendered_prompt_count_sites` pass (see Tests) |
-| `0550c73e` | `topic/vlm-count-one-bos` (#9) | kept | `test_vlm_engine` passes |
-| `0ecc0dc7` | `topic/cluster-shim-non-text` (#11) | kept | upstream v0.8.8 still reads without the non-text guard; `test_cluster_worker_shim` passes |
-| `d13a230c`, `98c6939d`, `22417628` | `topic/qwen35-gdn-prework-guard` (#7) | superseded, reverted in `7b16a1bd` | the guard required `_qwen3_5_advance_left_padding_info`, which no mlx-vlm revision in use exports (`36494b42` 0.8.1, `0.8.3-local01`, `integrate/v0.8.6` e8fed8d9 export only `_qwen3_5_advance_lengths_info`). Upstream mlx-vlm `86859618` ("Fix incorrect optimization in Qwen3.5 left padding for batches") removed the left-padding helper; upstream v0.8.8 prework needs only the lengths helper. Revert is clean; no `_qwen3_5_advance_left_padding_info` reference remains in `omlx/` or `tests/` except upstream's `getattr(..., None)` probe in `omlx/patches/qwen35_ane_prefill.py`. |
-| `53aaa0dc` | `topic/mllm-no-double-bos` (#8) | superseded: upstream `7a4ea399` (#4508) moved DFlash into the batched engines and removed `engine/dflash.py`; the BOS rule is covered by `TestBatchedEngineChatBos` | upstream tag + merge conflict resolution (8ad1e457) |
+| Fork commit(s) | Topic | Disposition on v0.8.8 | Evidence / status | Upstream status |
+|---|---|---|---|---|
+| `a61a49a7`, `cd40c395` | `topic/chat-template-no-double-bos` (#3) | kept, reworked: `template_owns_bos()` and `encode_rendered_prompt()` in `utils/tokenizer.py`; prefix-token cache kept | `test_utils_tokenizer`, `test_batched_engine`, `test_rendered_prompt_count_sites` pass (see Tests) | not submitted; nothing posted upstream before soak (ADR-0008; eejd/py-omlx#1) |
+| `0550c73e` | `topic/vlm-count-one-bos` (#9) | kept | `test_vlm_engine` passes | not submitted; nothing posted upstream before soak (ADR-0008; eejd/py-omlx#1) |
+| `0ecc0dc7` | `topic/cluster-shim-non-text` (#11) | kept | upstream v0.8.8 still reads without the non-text guard; `test_cluster_worker_shim` passes | not submitted; nothing posted upstream before soak (ADR-0008; eejd/py-omlx#1) |
+| `d13a230c`, `98c6939d`, `22417628` | `topic/qwen35-gdn-prework-guard` (#7) | superseded, reverted in `7b16a1bd` | the guard required `_qwen3_5_advance_left_padding_info` (present up to `86859618^`), which no mlx-vlm revision in use exports (`36494b42` 0.8.1, `0.8.3-local01`, `integrate/v0.8.6` e8fed8d9 export only `_qwen3_5_advance_lengths_info`). Upstream mlx-vlm `86859618` ("Fix incorrect optimization in Qwen3.5 left padding for batches") removed the left-padding helper; upstream v0.8.8 prework needs only the lengths helper. Revert is clean; no `_qwen3_5_advance_left_padding_info` reference remains in `omlx/` or `tests/` except upstream's `getattr(..., None)` probe in `omlx/patches/qwen35_ane_prefill.py`. | not submitted; reverted before any submission |
+| `53aaa0dc` | `topic/mllm-no-double-bos` (#8) | superseded: upstream `7a4ea399` (#4508) moved DFlash into the batched engines and removed `engine/dflash.py`; the BOS rule is covered by `TestBatchedEngineChatBos` | upstream tag + merge conflict resolution (8ad1e457) | not submitted; covered by upstream #4508 |
 
 ## Dependency bounds (release + topic)
 
@@ -29,7 +29,7 @@ then the qwen35 guard revert (7b16a1bd), then this file. Not tagged. Upstream `m
 | tokenizers | `>=0.23.1,<1.0` | `>=0.19.0` | `0.23.1` floor from transformers 5.27.1; 1.0.0 blocked |
 | huggingface-hub | `>=1.19.0` | same | unchanged |
 | numpy | `>=1.24.0,<2.4` | same | unchanged |
-| torch | `==2.15.0` (extra) | same | unchanged |
+| torch | `==2.15.0` (extra `transformers`) | same | unchanged. The extra pins torch, so the port must not require that extra as declared |
 
 MacPorts Portfile (`py314-omlx-local`) must: accept Python 3.14; use transformers 5.27.1 and
 tokenizers 0.23.3 (not 1.0.0); keep mlx 0.32.5 and the mlx-lm/mlx-vlm local providers.

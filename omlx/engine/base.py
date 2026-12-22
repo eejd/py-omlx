@@ -18,6 +18,7 @@ import mlx.core as mx
 
 from omlx.engine_core import get_mlx_executor
 from omlx.request import TokenLogprob
+from omlx.utils.tokenizer import encode_rendered_prompt
 
 logger = logging.getLogger(__name__)
 _preflight_logger = logging.getLogger("omlx.engine.preflight")
@@ -379,7 +380,7 @@ class BaseEngine(ABC):
                     min(len(a), len(b)),
                 )
                 if n:
-                    ids = list(self.tokenizer.encode(a[:n]))
+                    ids = encode_rendered_prompt(self.tokenizer, a[:n])
         except Exception as e:
             logger.debug(f"System prefix calc failed: {e}")
         cache[key] = ids

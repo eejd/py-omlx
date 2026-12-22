@@ -1190,6 +1190,32 @@ class TestBatchedEngineSpecPrefillForwarding:
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
 
+    @pytest.mark.asyncio
+    async def test_system_prefix_ids_are_prefix_of_single_bos_prompt(self):
+        """Shared system-prefix ids equal the head of the single-BOS prompt ids."""
+        from omlx.engine.batched import BatchedEngine
+        from omlx.utils.tokenizer import encode_rendered_prompt
+
+        class _BosTokenizer:
+            bos_token = "<s>"
+
+            @staticmethod
+            def encode(text, add_special_tokens=True):
+                ids = [ord(c) for c in text]
+                return [1, *ids] if add_special_tokens else ids
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._tokenizer = _BosTokenizer()
+        engine._apply_chat_template = lambda msgs, *args, **kwargs: "<s>" + "".join(
+            f"<{m['role']}>{m['content']}" for m in msgs
+        )
+        messages = [{"role": "system", "content": "sys"}]
+        assert engine._system_prefix_ids(messages, None, None) is None
+        ids = engine._system_prefix_ids(messages, None, None)
+        full = encode_rendered_prompt(engine._tokenizer, "<s><system>sys<user>hi")
+        assert ids == encode_rendered_prompt(engine._tokenizer, "<s><system>sys<user>")
+        assert full[: len(ids)] == ids
+
 
 class _TemplateTokenizer:
     """Renders a readable prompt and encodes one id per character."""

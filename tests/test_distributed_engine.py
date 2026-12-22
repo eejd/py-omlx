@@ -1570,3 +1570,71 @@ async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content(
     for output in outputs:
         parser.feed(output.new_text)
     assert parser.finish() == ("", "Paris is it.")
+
+
+@pytest.mark.asyncio
+async def test_distributed_partial_chat_sends_rendered_text_to_completions():
+    prompts = []
+
+    def handler(request):
+        prompts.append(json.loads(request.content)["prompt"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"text": "ok", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    engine = _ready_engine(handler)
+    engine._preprocess_messages = lambda messages: messages
+    engine._model_settings = SimpleNamespace(specprefill_enabled=False)
+    engine._apply_chat_template = lambda messages, *args, **kwargs: "<assistant>hi"
+    try:
+        output = await engine.chat(
+            [{"role": "assistant", "content": "hi"}], is_partial=True
+        )
+    finally:
+        await engine._client.aclose()
+
+    assert prompts == ["<assistant>hi"]
+    assert output.text == "ok"
+
+
+@pytest.mark.asyncio
+async def test_distributed_partial_stream_chat_sends_rendered_text_to_completions():
+    prompts = []
+    events = [
+        {"choices": [{"text": "ok", "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    ]
+    content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    content += "data: [DONE]\n\n"
+
+    def handler(request):
+        prompts.append(json.loads(request.content)["prompt"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=content,
+        )
+
+    engine = _ready_engine(handler)
+    engine._preprocess_messages = lambda messages: messages
+    engine._model_settings = SimpleNamespace(specprefill_enabled=False)
+    engine._apply_chat_template = lambda messages, *args, **kwargs: "<assistant>hi"
+    try:
+        outputs = [
+            output
+            async for output in engine.stream_chat(
+                [{"role": "assistant", "content": "hi"}], is_partial=True
+            )
+        ]
+    finally:
+        await engine._client.aclose()
+
+    assert prompts == ["<assistant>hi"]
+    assert "".join(output.new_text for output in outputs) == "ok"

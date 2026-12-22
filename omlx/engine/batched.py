@@ -1143,6 +1143,17 @@ class BatchedEngine(BaseEngine):
                 specprefill_kwargs[key] = kwargs.pop(key)
         return specprefill_kwargs
 
+    def _rendered_prompt_input(
+        self, prompt: str, prepared: tuple[str, list[int]] | None
+    ) -> str | list[int]:
+        """Prompt for generate()/stream_generate() given a rendered chat prompt.
+
+        Subclasses whose generate paths take text override this to keep the string.
+        """
+        if prepared is not None:
+            return prepared[1]
+        return encode_rendered_prompt(self._tokenizer, prompt)
+
     def _inject_specprefill_system_end(
         self,
         messages: list[dict[str, Any]],
@@ -1507,11 +1518,7 @@ class BatchedEngine(BaseEngine):
             kwargs["system_prefix_ids"] = system_prefix
 
         return await self.generate(
-            prompt=(
-                prepared[1]
-                if prepared is not None
-                else encode_rendered_prompt(self._tokenizer, prompt)
-            ),
+            prompt=self._rendered_prompt_input(prompt, prepared),
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
@@ -1678,11 +1685,7 @@ class BatchedEngine(BaseEngine):
             kwargs["system_prefix_ids"] = system_prefix
 
         async for output in self.stream_generate(
-            prompt=(
-                prepared[1]
-                if prepared is not None
-                else encode_rendered_prompt(self._tokenizer, prompt)
-            ),
+            prompt=self._rendered_prompt_input(prompt, prepared),
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
