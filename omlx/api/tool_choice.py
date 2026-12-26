@@ -37,9 +37,25 @@ _OPENINGS = {
         '<tool_call>\n{"name": "',
     ),
 }
-# What stands around the function's name once the reply has the opening of a
-# required call: the text before it, and the text that closes it.
-_NAME_AFFIXES = {"qwen3_coder": ("=", ">"), "json_tools": ("", '"')}
+# A call after its opening, as grammar elements: the text around the function's
+# name, then the arguments and the call's end.
+_CALLS = {
+    "qwen3_coder": (
+        "={name}>",
+        [
+            {"type": "any_text", "excludes": ["</function>"]},
+            {"type": "const_string", "value": "</function>\n</tool_call>"},
+        ],
+    ),
+    "json_tools": (
+        '{name}", "arguments":',
+        [
+            {"type": "regex", "pattern": " ?"},
+            {"type": "json_schema", "json_schema": {"type": "object"}},
+            {"type": "const_string", "value": "}\n</tool_call>"},
+        ],
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -55,13 +71,14 @@ class ForcedToolCall:
     ``thinks``: the prompt opens the reasoning block, so the model reasons
     before the call.
 
-    ``names``: the functions the model may choose from, each with the text
-    around its name in this format. Empty when ``opening`` names the function.
+    ``kind`` is the call format. ``names``: the offered functions, one of which
+    every call the model starts must name; empty when ``single``.
     """
 
     opening: str
     close: str
     single: bool
+    kind: str
     thinks: bool = False
     names: tuple[str, ...] = ()
 
@@ -131,16 +148,18 @@ def resolve_forced_tool_call(
     named, required = _OPENINGS[kind]
     opening = named.format(name=name) if name is not None else required
     close = getattr(tokenizer, "tool_call_end", None) or "</tool_call>"
-    choices = ()
-    if name is None:
-        before, after = _NAME_AFFIXES[kind]
-        choices = tuple(f"{before}{choice}{after}" for choice in names)
-    return ForcedToolCall(opening=opening, close=close, single=single, names=choices)
+    return ForcedToolCall(
+        opening=opening,
+        close=close,
+        single=single,
+        kind=kind,
+        names=() if single else tuple(names),
+    )
 
 
 def _compile_tool_names(engine: Any, forced: ForcedToolCall) -> Any:
-    """A grammar for the reply after ``forced.opening``: every call names one of
-    ``forced.names``, everything else is free. None without a grammar backend."""
+    """A grammar for the reply after ``forced.opening``: calls that each name one
+    of ``forced.names``, and nothing else. None without a grammar backend."""
     compiler = getattr(engine, "grammar_compiler", None)
     if compiler is None:
         logger.warning(
@@ -148,24 +167,28 @@ def _compile_tool_names(engine: Any, forced: ForcedToolCall) -> Any:
             "function that is not in tools"
         )
         return None
-    start = forced.opening.partition("\n")[0]
+    opening = _OPENINGS[forced.kind][1]
+    name_format, arguments = _CALLS[forced.kind]
     name = {
         "type": "or",
-        "elements": [{"type": "const_string", "value": n} for n in forced.names],
+        "elements": [
+            {"type": "const_string", "value": name_format.format(name=n)}
+            for n in forced.names
+        ],
     }
-    rest = {"type": "any_text", "excludes": [start]}
-    call = [{"type": "const_string", "value": forced.opening}, name, rest]
+    space = {"type": "regex", "pattern": r"[ \t\r\n]{0,32}"}
+    another = [space, {"type": "const_string", "value": opening}, name, *arguments]
+    elements = [
+        # The only offered function is already named in the opening.
+        *([name] if forced.opening == opening else []),
+        *arguments,
+        {"type": "star", "content": {"type": "sequence", "elements": another}},
+        space,
+    ]
     return compiler.compile_structural_tag(
         {
             "type": "structural_tag",
-            "format": {
-                "type": "sequence",
-                "elements": [
-                    name,
-                    rest,
-                    {"type": "star", "content": {"type": "sequence", "elements": call}},
-                ],
-            },
+            "format": {"type": "sequence", "elements": elements},
         }
     )
 

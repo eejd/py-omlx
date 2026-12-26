@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for forced tool calls (OpenAI ``tool_choice``, #2877)."""
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -57,6 +58,7 @@ class TestResolveForcedToolCall:
             opening="<tool_call>\n<function=get_time>",
             close="</tool_call>",
             single=True,
+            kind="qwen3_coder",
         )
 
     def test_required_leaves_the_name_to_the_model(self):
@@ -116,7 +118,9 @@ class TestResolveForcedToolCall:
 
 
 class TestForcedCallMessages:
-    FORCED = ForcedToolCall(opening="<tool_call>\n<function=f>", close="", single=True)
+    FORCED = ForcedToolCall(
+        opening="<tool_call>\n<function=f>", close="", single=True, kind="qwen3_coder"
+    )
 
     def test_opening_is_a_partial_assistant_turn(self):
         messages = [{"role": "user", "content": "hi"}]
@@ -201,36 +205,65 @@ class TestForcedToolCallOutputs:
         assert "".join(o.new_text for o in outputs) == outputs[-1].text
         assert outputs[-1].completion_tokens == 2
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("parser", "good", "bad"),
-        [
-            (qwen3_coder, "=get_time>", "=example_function>"),
-            (json_tools, 'get_time"', 'example_function"'),
-        ],
-    )
-    async def test_required_limits_every_name_to_the_offered_tools(
-        self, parser, good, bad
-    ):
+    @staticmethod
+    async def _accepts(parser, tools):
+        """Whether the grammar of a required call allows a whole reply."""
         xgr = pytest.importorskip("xgrammar")
         vocab = [chr(i) for i in range(128)] + ["<eos>"]
-        forced = resolve_forced_tool_call("required", TOOLS, _tokenizer(parser))
+        forced = resolve_forced_tool_call("required", tools, _tokenizer(parser))
         engine = FakeEngine(_stream(["x"]))
         engine.grammar_compiler = xgr.GrammarCompiler(
             xgr.TokenizerInfo(vocab, stop_token_ids=[128])
         )
-
         await _collect(engine, USER, forced, max_tokens=64)
+        grammar = engine.calls[0]["compiled_grammar"]
 
         def accepts(text):
-            matcher = xgr.GrammarMatcher(engine.calls[0]["compiled_grammar"])
-            return matcher.accept_string(text) and matcher.accept_token(128)
+            assert text.startswith(forced.opening)
+            matcher = xgr.GrammarMatcher(grammar)
+            return matcher.accept_string(
+                text[len(forced.opening) :]
+            ) and matcher.accept_token(128)
 
-        first = good + " anything </tool_call>\n"
-        assert accepts(first)
-        assert accepts(first + forced.opening + good + " more </tool_call>")
-        assert not accepts(bad)
-        assert not accepts(first + forced.opening + bad)
+        return accepts
+
+    @staticmethod
+    def _call(parser, name, value="Vienna"):
+        if parser is json_tools:
+            arguments = json.dumps({"city": value})
+            return (
+                f'<tool_call>\n{{"name": "{name}", "arguments": {arguments}}}\n</tool_call>'
+            )
+        return (
+            f"<tool_call>\n<function={name}>\n<parameter=city>\n{value}\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parser", [qwen3_coder, json_tools])
+    @pytest.mark.parametrize("tools", [TOOLS, TOOLS[:1]])
+    async def test_required_limits_every_name_to_the_offered_tools(self, parser, tools):
+        accepts = await self._accepts(parser, tools)
+        good = self._call(parser, tools[0]["function"]["name"])
+        bad = self._call(parser, "example_function")
+
+        assert accepts(good)
+        assert accepts(good + "\n" + good)
+        assert not accepts(good + "\n" + bad)
+        if len(tools) > 1:
+            assert not accepts(bad)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parser", [qwen3_coder, json_tools])
+    async def test_required_leaves_arguments_alone_and_calls_whole(self, parser):
+        accepts = await self._accepts(parser, TOOLS)
+        name = TOOLS[0]["function"]["name"]
+        good = self._call(parser, name)
+
+        assert accepts(self._call(parser, name, 'a <tool_call> tag, "name": "x" <b>'))
+        assert not accepts(good[: -len("\n</tool_call>")])
+        # A call without its wrapper reaches the parsers too.
+        assert not accepts(good + "\n<function=example_function>\n</function>")
 
     @pytest.mark.asyncio
     async def test_no_grammar_when_the_opening_names_the_function(self):
