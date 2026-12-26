@@ -5,7 +5,7 @@ Release base: `jundot/omlx` tag `v0.8.8` (9e7ef0703f902d0bbcdd5e61f707aef590cc93
 `v0.8.8` (8ad1e457), then `topic/py314-transformers-5.27` (13dd0ca0) merged `--no-ff` (03d7fa80),
 then the qwen35 guard revert (7b16a1bd), then this file, then `topic/bos-partial-prefix` merged
 `--no-ff` (48c5d8e0). Tagged `v0.8.8-local01` on `local`. Upstream `main` is not merged.
-`integrate/v0.8.8-local02` = that `local` (eb7b2980) with the three 2026-12-26 topics below, each cut
+`integrate/v0.8.8-local02` = that `local` (eb7b2980) with the four 2026-12-26 topics below, each cut
 from `v0.8.8` and merged `--no-ff`.
 
 ## Fork patch disposition against v0.8.8
@@ -19,8 +19,9 @@ from `v0.8.8` and merged `--no-ff`.
 | `53aaa0dc` | `topic/mllm-no-double-bos` (#8) | superseded: upstream `7a4ea399` (#4508) moved DFlash into the batched engines and removed `engine/dflash.py`; the BOS rule is covered by `TestBatchedEngineChatBos` | upstream tag + merge conflict resolution (8ad1e457) | not submitted; covered by upstream #4508 |
 | `29785f6e` | `topic/bos-partial-prefix` (seeded from the integrate head: the BOS code exists only in the merge resolution) | new: distributed partial chat sends rendered text; shared system-prefix ids use `encode_rendered_prompt` | two distributed regressions and one prefix regression | not submitted; nothing posted upstream before soak (ADR-0008) |
 | `70605d1d` | `topic/mlx-vlm-trust-remote-code` | new: the three `get_model_and_args` wrappers pass loader arguments on. mlx-vlm 0.8.6 adds `trust_remote_code`; without this, Qwen4 does not load and other VLMs fall back to the text engine | wrapper test fails on `v0.8.8`, passes here; macports-ports-local#2276 | not submitted; upstream pins mlx-vlm 0.8.1, where it does not occur |
-| `65c92908` | `topic/mlx-headers-fallback` | new: NAX kernels find the headers of a system MLX of the running version | on an M5 Pro with MacPorts MLX 0.32.5 the kernel tests go from 526 failed to 625 passed | not submitted |
-| `91dc47ed` | `topic/forced-tool-choice` | adopted from jundot/omlx@2e5b36fc (Hu Di, PR #6138): `tool_choice` `required` and named functions are honoured on `/v1/chat/completions` for the `qwen3_coder` and `json_tools` formats; other formats get a 400, and so does Qwen4, whose chat encoding cannot continue a partial assistant turn | the PR's own tests pass | open: jundot/omlx#6138, issue #2877. Retire when merged |
+| `65c92908`, `f49ea913` | `topic/mlx-headers-fallback` | new: NAX kernels (MoE gather, packed Qwen3.5, GLM-5 decode) find the headers of a system MLX of the running version, and stay off without them. `minimax_m3_vl/msa.py` still looks in the package only and falls back | on an M5 Pro with MacPorts MLX 0.32.5 the kernel tests go from 526 failed to 625 passed | not submitted |
+| `91dc47ed`, `75305430` | `topic/forced-tool-choice` | adopted from jundot/omlx@2e5b36fc (Hu Di, PR #6138): `tool_choice` `required` and named functions are honoured on `/v1/chat/completions` for the `qwen3_coder` and `json_tools` formats; other formats get a 400. `75305430` is ours: logprobs, first-token time and the token limit | the PR's tests and two of ours pass | open: jundot/omlx#6138, issue #2877. Retire when merged |
+| `8df2fb09` | `topic/qwen4-partial-turn` | adopted from jundot/omlx@a7dc5e27 (Jan Schermer, #6661): Qwen4 continues a partial assistant turn. Forced calls on Qwen4 need it | its tests pass | merged upstream after v0.8.8; drops out with the next release merge |
 
 Known limitation (same as v0.8.8): on the distributed partial path the remote `/v1/completions`
 adds default special tokens to the rendered text, so a template that emits BOS itself gets two.
