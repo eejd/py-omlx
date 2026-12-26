@@ -213,6 +213,7 @@ from .api.tool_calling import (
 from .api.tool_choice import (
     ForcedToolCall,
     forced_call_messages,
+    forced_tool_call_output,
     forced_tool_call_outputs,
     resolve_forced_tool_call,
 )
@@ -5663,10 +5664,9 @@ async def create_chat_completion(
             start_time = time.perf_counter()
 
             if forced_call is not None:
-                async for chunk in forced_tool_call_outputs(
+                output = await forced_tool_call_output(
                     engine, messages, forced_call, **chat_kwargs
-                ):
-                    output = chunk
+                )
             else:
                 output = await engine.chat(messages=messages, **chat_kwargs)
 

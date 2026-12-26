@@ -10,6 +10,7 @@ from mlx_lm.tool_parsers import gemma4, json_tools, qwen3_coder
 from omlx.api.tool_choice import (
     ForcedToolCall,
     forced_call_messages,
+    forced_tool_call_output,
     forced_tool_call_outputs,
     resolve_forced_tool_call,
 )
@@ -283,3 +284,36 @@ class TestForcedToolCallOutputs:
         assert outputs[-1].finish_reason == "length"
         assert outputs[-1].text == "Hmm hmm"
         assert "".join(o.new_text for o in outputs) == "Hmm hmm"
+
+    @pytest.mark.asyncio
+    async def test_reasoning_that_leaves_no_room_for_a_call_ends_with_length(self):
+        forced = replace(
+            resolve_forced_tool_call(NAMED, TOOLS, _tokenizer()), thinks=True
+        )
+        engine = FakeEngine(_stream(["Hm", "m"]))
+
+        outputs = await _collect(engine, USER, forced, max_tokens=8)
+
+        assert len(engine.calls) == 1
+        assert outputs[-1].finished and outputs[-1].finish_reason == "length"
+        assert outputs[-1].text == "Hmm"
+
+    @pytest.mark.asyncio
+    async def test_whole_output_keeps_every_logprob_and_the_first_token_time(self):
+        forced = replace(
+            resolve_forced_tool_call(NAMED, TOOLS, _tokenizer()), thinks=True
+        )
+
+        def stream(pieces, start):
+            return [
+                replace(o, logprobs=[piece], first_token_at=None, generated_at=start + i)
+                for i, (o, piece) in enumerate(zip(_stream(pieces), pieces))
+            ]
+
+        engine = FakeEngine(stream(["Hm", "m"], 5.0), stream([CALL[:20], CALL[20:]], 9.0))
+
+        output = await forced_tool_call_output(engine, USER, forced, max_tokens=512)
+
+        assert output.logprobs == ["Hm", "m", CALL[:20], CALL[20:]]
+        assert output.first_token_at == 5.0
+        assert output.text.endswith("</tool_call>")

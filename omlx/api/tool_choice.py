@@ -185,7 +185,6 @@ async def forced_tool_call_outputs(
         if last.finish_reason != "stop":
             yield last  # out of tokens (or failed) while reasoning: no call
             return
-        yield replace(last, finished=False, finish_reason=None)
         reasoning = last.text
         head = f"{think_end}\n\n{forced.opening}"
         base = replace(
@@ -193,13 +192,16 @@ async def forced_tool_call_outputs(
             text=reasoning,
             completion_tokens=last.completion_tokens + _token_count(tokenizer, head),
         )
+        remaining = kwargs.get("max_tokens", 256) - base.completion_tokens
+        if remaining < 1:
+            yield replace(last, finish_reason="length")  # no room for a call
+            return
+        yield replace(last, finished=False, finish_reason=None)
         messages = forced_call_messages(messages, forced, reasoning.strip())
         kwargs = {**kwargs, "is_partial": True}
         kwargs.pop("_prepared_prompt", None)
         kwargs.pop("thinking_budget", None)
-        kwargs["max_tokens"] = max(
-            1, kwargs.get("max_tokens", 256) - base.completion_tokens
-        )
+        kwargs["max_tokens"] = remaining
         if kwargs.get("_request_id"):
             kwargs["_request_id"] = f"{kwargs['_request_id']}-call"
     kwargs["stop"] = stop
@@ -228,3 +230,23 @@ async def forced_tool_call_outputs(
                     first_token_at=base.first_token_at,
                 )
             yield replace(output, text=text, new_text=new_text)
+
+
+async def forced_tool_call_output(
+    engine: Any, messages: list[dict], forced: ForcedToolCall, **kwargs: Any
+) -> Any:
+    """The whole forced reply as one output, as ``engine.chat`` returns it.
+
+    A streamed output carries only its new tokens' logprobs, and engines may
+    set only ``generated_at`` on it.
+    """
+    logprobs: list = []
+    first_token_at = None
+    async with aclosing(
+        forced_tool_call_outputs(engine, messages, forced, **kwargs)
+    ) as outputs:
+        async for output in outputs:
+            logprobs.extend(output.logprobs or [])
+            if first_token_at is None:
+                first_token_at = output.first_token_at or output.generated_at
+    return replace(output, logprobs=logprobs or None, first_token_at=first_token_at)
