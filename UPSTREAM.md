@@ -1,10 +1,12 @@
-# Work carried on `integrate/v0.8.8` that is not in jundot/omlx
+# Work carried on `local` that is not in jundot/omlx
 
 Release base: `jundot/omlx` tag `v0.8.8` (9e7ef0703f902d0bbcdd5e61f707aef590cc9359).
 `integrate/v0.8.8` = `origin/local` (2b7a88f3, fork patches on v0.7.0) merged `--no-ff` with
 `v0.8.8` (8ad1e457), then `topic/py314-transformers-5.27` (13dd0ca0) merged `--no-ff` (03d7fa80),
 then the qwen35 guard revert (7b16a1bd), then this file, then `topic/bos-partial-prefix` merged
-`--no-ff` (48c5d8e0). Not tagged. Upstream `main` is not merged.
+`--no-ff` (48c5d8e0). Tagged `v0.8.8-local01` on `local`. Upstream `main` is not merged.
+`integrate/v0.8.8-local02` = that `local` (eb7b2980) with the four 2026-12-26 topics below, each cut
+from `v0.8.8` and merged `--no-ff`.
 
 ## Fork patch disposition against v0.8.8
 
@@ -16,6 +18,10 @@ then the qwen35 guard revert (7b16a1bd), then this file, then `topic/bos-partial
 | `d13a230c`, `98c6939d`, `22417628` | `topic/qwen35-gdn-prework-guard` (#7) | superseded, reverted in `7b16a1bd` | the guard required `_qwen3_5_advance_left_padding_info` (present up to `86859618^`), which no mlx-vlm revision in use exports (`36494b42` 0.8.1, `0.8.3-local01`, `integrate/v0.8.6` e8fed8d9 export only `_qwen3_5_advance_lengths_info`). Upstream mlx-vlm `86859618` ("Fix incorrect optimization in Qwen3.5 left padding for batches") removed the left-padding helper; upstream v0.8.8 prework needs only the lengths helper. Revert is clean; no `_qwen3_5_advance_left_padding_info` reference remains in `omlx/` or `tests/` except upstream's `getattr(..., None)` probe in `omlx/patches/qwen35_ane_prefill.py`. | not submitted; reverted before any submission |
 | `53aaa0dc` | `topic/mllm-no-double-bos` (#8) | superseded: upstream `7a4ea399` (#4508) moved DFlash into the batched engines and removed `engine/dflash.py`; the BOS rule is covered by `TestBatchedEngineChatBos` | upstream tag + merge conflict resolution (8ad1e457) | not submitted; covered by upstream #4508 |
 | `29785f6e` | `topic/bos-partial-prefix` (seeded from the integrate head: the BOS code exists only in the merge resolution) | new: distributed partial chat sends rendered text; shared system-prefix ids use `encode_rendered_prompt` | two distributed regressions and one prefix regression | not submitted; nothing posted upstream before soak (ADR-0008) |
+| `70605d1d` | `topic/mlx-vlm-trust-remote-code` | new: the three `get_model_and_args` wrappers pass loader arguments on. mlx-vlm 0.8.6 adds `trust_remote_code`; without this, Qwen4 does not load and other VLMs fall back to the text engine | wrapper test fails on `v0.8.8`, passes here; macports-ports-local#2276 | not submitted; upstream pins mlx-vlm 0.8.1, where it does not occur |
+| `65c92908`, `f49ea913` | `topic/mlx-headers-fallback` | new: NAX kernels (MoE gather, packed Qwen3.5, GLM-5 decode) find the headers of a system MLX of the running version, and stay off without them. `minimax_m3_vl/msa.py` still looks in the package only and falls back | on an M5 Pro with MacPorts MLX 0.32.5 the kernel tests go from 526 failed to 625 passed | not submitted |
+| `91dc47ed`, `75305430` | `topic/forced-tool-choice` | adopted from jundot/omlx@2e5b36fc (Hu Di, with JarJarFran, PR #6138): `tool_choice` `required` and named functions are honoured on `/v1/chat/completions` for the `qwen3_coder` and `json_tools` formats; other formats get a 400. `75305430` is ours: logprobs, first-token time and the token limit | the PR's tests and two of ours pass | open: jundot/omlx#6138, issue #2877. Retire when merged |
+| `8df2fb09` | `topic/qwen4-partial-turn` | adopted from jundot/omlx@a7dc5e27 (Jan Schermer, #6661): Qwen4 continues a partial assistant turn. Forced calls on Qwen4 need it | its tests pass | merged upstream after v0.8.8; drops out with the next release merge |
 
 Known limitation (same as v0.8.8): on the distributed partial path the remote `/v1/completions`
 adds default special tokens to the rendered text, so a template that emits BOS itself gets two.

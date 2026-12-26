@@ -16,8 +16,8 @@ the slow steel path.
 This module runs the same product on the tensor units with its own
 segmented tile scheduling (faster than mlx 0.32.3's on an M5 Max for MoE
 prefill), as ``mx.fast.metal_kernel`` kernels on top of the NAX
-tile primitives of the installed mlx (``steel/gemm/nax.h``, read from the
-package's ``include`` directory):
+tile primitives of the installed mlx (``steel/gemm/nax.h``, read from its
+installed headers):
 
 - a one-threadgroup pre-pass cuts every expert's run of sorted rows into
   (row_start, expert, rows) tiles of at most BM rows (64, 96 or 128), so
@@ -102,11 +102,12 @@ import logging
 import math
 import threading
 from functools import partial
-from pathlib import Path
 from typing import NamedTuple, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from ..utils.mlx_headers import mlx_include_dir
 
 logger = logging.getLogger(__name__)
 
@@ -146,14 +147,14 @@ _MLX_MM_HEADERS = (
 
 
 def _read_mlx_headers(paths: tuple[str, ...]) -> Optional[str]:
-    """Flatten mlx kernel headers from the installed package.
+    """Flatten the installed mlx kernel headers.
 
     ``mx.fast.metal_kernel`` already prepends mlx's ``utils.h`` preamble, so
     it (and what it includes) is skipped; quoted mlx includes are inlined
     once and ``#pragma once`` dropped, system includes are kept.
     """
-    root = Path(mx.__file__).parent / "include"
-    if not root.is_dir():
+    root = mlx_include_dir()
+    if root is None:
         return None
     seen = {root / p for p in _MLX_UTILS_HEADERS}
 
@@ -1406,9 +1407,9 @@ def _get_act_kernel(kind: str):
         if mlx_src is None:
             _act_header_failed = True
             logger.warning(
-                "mlx kernel headers not found under %s; NAX gate/up "
+                "mlx kernel headers not found for %s; NAX gate/up "
                 "activation epilogue disabled",
-                Path(mx.__file__).parent / "include",
+                mx.__file__,
             )
             return None
         header = mlx_src + _MM_HEADER + _ACT_HEADER
@@ -1477,9 +1478,9 @@ def _get_kernel(kind: str):
             if mlx_src is None:
                 _header_failed = True
                 logger.warning(
-                    "mlx kernel headers not found under %s; NAX sorted "
+                    "mlx kernel headers not found for %s; NAX sorted "
                     "gather_qmm disabled",
-                    Path(mx.__file__).parent / "include",
+                    mx.__file__,
                 )
                 return None
             mapped = kind.endswith("_map")

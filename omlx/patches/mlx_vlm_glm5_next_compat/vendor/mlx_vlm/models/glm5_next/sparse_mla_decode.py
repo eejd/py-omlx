@@ -11,6 +11,8 @@ import re
 
 import mlx.core as mx
 
+from omlx.utils.mlx_headers import mlx_include_dir
+
 # Key tile: four 32-key column fragments. Head fragments have 16 rows.
 _NAX_COLUMN_FRAGMENTS = 4
 _NAX_FRAGMENT_HEAD_ROWS = 16
@@ -20,7 +22,7 @@ _NAX_LATENT_TILE_ELEMENTS = 4 * _METAL_SIMDGROUP_LANES
 _NAX_MAX_HEAD_FRAGMENTS = 4
 _MERGE_THREADGROUP_LANES = 8 * _METAL_SIMDGROUP_LANES
 
-_INC = os.path.join(os.path.dirname(mx.__file__), "include")
+_INC = mlx_include_dir()
 
 
 def _inline(rel, seen):

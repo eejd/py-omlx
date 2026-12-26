@@ -24,6 +24,7 @@ from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as _decode_kern
 from omlx.patches.deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from omlx.patches.glm_moe_dsa.sparse_mla_nax import nax_sparse_mla_available
 from omlx.patches.glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
+from omlx.utils.mlx_headers import mlx_include_dir
 from omlx.patches.glm_moe_dsa.deepseek_v32 import (
     Model as DSV32Model,
     group_expert_select,
@@ -1532,6 +1533,7 @@ class Glm5NextSparseAttention(nn.Module):
             and self.num_heads <= 64
             and _small_selector_ok(self.indexer, idx_cache, batch_size, query_rows)
             and nax_sparse_mla_available()
+            and mlx_include_dir() is not None
         )
 
     def _batched_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
@@ -1562,6 +1564,7 @@ class Glm5NextSparseAttention(nn.Module):
         return (
             _small_selector_ok(self.indexer, cache[1], batch_size, query_rows)
             and nax_sparse_mla_available()
+            and mlx_include_dir() is not None
         )
 
     def _decode_fused(
