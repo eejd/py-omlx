@@ -4,18 +4,23 @@
 ``"required"`` and a named function make the reply a call. The reply is
 started with the opening of a call in the model's own format, as its chat
 template renders an assistant turn with calls, and the model writes the rest.
-No grammar is needed, so this works without xgrammar and on every engine that
-renders oMLX's partial assistant turns.
+That needs no grammar, so it works without xgrammar and on every engine that
+renders oMLX's partial assistant turns. Where the model chooses the function,
+a grammar limits the name to the offered ones when xgrammar is installed.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any
 
 from ..exceptions import InvalidRequestError
+
+logger = logging.getLogger(__name__)
 
 # The opening of a call per tool parser, as the chat templates render it.
 # Named: through the name, cut where the template's next token starts.
@@ -32,6 +37,9 @@ _OPENINGS = {
         '<tool_call>\n{"name": "',
     ),
 }
+# What stands around the function's name once the reply has the opening of a
+# required call: the text before it, and the text that closes it.
+_NAME_AFFIXES = {"qwen3_coder": ("=", ">"), "json_tools": ("", '"')}
 
 
 @dataclass(frozen=True)
@@ -46,12 +54,16 @@ class ForcedToolCall:
 
     ``thinks``: the prompt opens the reasoning block, so the model reasons
     before the call.
+
+    ``names``: the functions the model may choose from, each with the text
+    around its name in this format. Empty when ``opening`` names the function.
     """
 
     opening: str
     close: str
     single: bool
     thinks: bool = False
+    names: tuple[str, ...] = ()
 
 
 def _tool_names(tools: list[dict] | None) -> list[str]:
@@ -119,7 +131,43 @@ def resolve_forced_tool_call(
     named, required = _OPENINGS[kind]
     opening = named.format(name=name) if name is not None else required
     close = getattr(tokenizer, "tool_call_end", None) or "</tool_call>"
-    return ForcedToolCall(opening=opening, close=close, single=single)
+    choices = ()
+    if name is None:
+        before, after = _NAME_AFFIXES[kind]
+        choices = tuple(f"{before}{choice}{after}" for choice in names)
+    return ForcedToolCall(opening=opening, close=close, single=single, names=choices)
+
+
+def _compile_tool_names(engine: Any, forced: ForcedToolCall) -> Any:
+    """A grammar for the reply after ``forced.opening``: every call names one of
+    ``forced.names``, everything else is free. None without a grammar backend."""
+    compiler = getattr(engine, "grammar_compiler", None)
+    if compiler is None:
+        logger.warning(
+            "tool_choice 'required': no grammar backend, so the model may name a "
+            "function that is not in tools"
+        )
+        return None
+    start = forced.opening.partition("\n")[0]
+    name = {
+        "type": "or",
+        "elements": [{"type": "const_string", "value": n} for n in forced.names],
+    }
+    rest = {"type": "any_text", "excludes": [start]}
+    call = [{"type": "const_string", "value": forced.opening}, name, rest]
+    return compiler.compile_structural_tag(
+        {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    name,
+                    rest,
+                    {"type": "star", "content": {"type": "sequence", "elements": call}},
+                ],
+            },
+        }
+    )
 
 
 def forced_call_messages(
@@ -205,6 +253,10 @@ async def forced_tool_call_outputs(
         if kwargs.get("_request_id"):
             kwargs["_request_id"] = f"{kwargs['_request_id']}-call"
     kwargs["stop"] = stop
+    if forced.names:
+        kwargs["compiled_grammar"] = await asyncio.to_thread(
+            _compile_tool_names, engine, forced
+        )
     prefix = (base.text if base is not None else "") + head
     pending = head
     async with aclosing(engine.stream_chat(messages=messages, **kwargs)) as outputs:
