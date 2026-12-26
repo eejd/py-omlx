@@ -54,3 +54,19 @@ def test_prefix_headers_of_another_version_are_refused(mlx_at):
 
 def test_no_headers(mlx_at):
     assert mlx_headers.mlx_include_dir() is None
+
+
+def test_packed_linear_stays_off_without_headers(monkeypatch):
+    """Packing swaps the layers before it compiles the kernels."""
+    from types import SimpleNamespace
+
+    from omlx.custom_kernels import nax
+    from omlx.patches import qwen35_packed_linear as packed
+
+    language = type("LanguageModel", (), {"__module__": "mlx_vlm.models.qwen3_5"})()
+    model = SimpleNamespace(language_model=language)
+    monkeypatch.setattr(nax, "is_nax_available", lambda: True)
+    monkeypatch.setattr(packed, "mlx_include_dir", lambda: "/headers")
+    assert packed.enabled(model)
+    monkeypatch.setattr(packed, "mlx_include_dir", lambda: None)
+    assert not packed.enabled(model)
