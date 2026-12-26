@@ -1626,3 +1626,32 @@ def test_vlm_load_scatters_image_rows_past_int32_elements(tmp_path):
         mx.ones((1, hidden), dtype=mx.bfloat16),
     )
     assert merged.shape == embeds.shape
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "minimax_m3_vl", "llama"])
+def test_get_model_and_args_wrappers_pass_loader_arguments_on(monkeypatch, model_type):
+    """mlx-vlm's load_model may pass arguments the wrappers do not know."""
+    import mlx_vlm.utils as vlm_utils
+
+    from omlx.patches import mlx_vlm_minimax_m3_compat as minimax
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as qwen4
+    from omlx.utils import model_loading
+
+    calls = []
+
+    def loader(config, model_path=None, trust_remote_code=False):
+        calls.append(trust_remote_code)
+        return object(), config["model_type"]
+
+    monkeypatch.setattr(vlm_utils, "get_model_and_args", loader)
+    monkeypatch.setattr(vlm_utils, "load_model", vlm_utils.load_model)
+    model_loading._patch_mlx_vlm_model_file_trust()
+    qwen4._patch_model_file_bypass()
+    minimax._patch_get_model_and_args(vlm_utils)
+
+    _, resolved = vlm_utils.get_model_and_args(
+        config={"model_type": model_type}, model_path=None, trust_remote_code=True
+    )
+
+    assert resolved == model_type
+    assert calls == [True]
