@@ -4,18 +4,23 @@
 ``"required"`` and a named function make the reply a call. The reply is
 started with the opening of a call in the model's own format, as its chat
 template renders an assistant turn with calls, and the model writes the rest.
-No grammar is needed, so this works without xgrammar and on every engine that
-renders oMLX's partial assistant turns.
+That needs no grammar, so it works without xgrammar and on every engine that
+renders oMLX's partial assistant turns. Where the model chooses the function,
+a grammar limits the name to the offered ones when xgrammar is installed.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any
 
 from ..exceptions import InvalidRequestError
+
+logger = logging.getLogger(__name__)
 
 # The opening of a call per tool parser, as the chat templates render it.
 # Named: through the name, cut where the template's next token starts.
@@ -32,6 +37,43 @@ _OPENINGS = {
         '<tool_call>\n{"name": "',
     ),
 }
+# A call after its opening, as grammar elements: the text around the function's
+# name, then the arguments and the call's end. Whatever a value holds is data,
+# tool-call markers included.
+_CALLS = {
+    "qwen3_coder": (
+        "={name}>",
+        [
+            {"type": "const_string", "value": "\n"},
+            {
+                "type": "star",
+                "content": {
+                    "type": "sequence",
+                    "elements": [
+                        {"type": "const_string", "value": "<parameter="},
+                        {"type": "any_text", "excludes": [">"]},
+                        {"type": "const_string", "value": ">\n"},
+                        {"type": "any_text", "excludes": ["\n</parameter>"]},
+                        {"type": "const_string", "value": "\n</parameter>\n"},
+                    ],
+                },
+            },
+            {"type": "const_string", "value": "</function>\n</tool_call>"},
+        ],
+    ),
+    "json_tools": (
+        '{name}", "arguments":',
+        [
+            {"type": "regex", "pattern": " ?"},
+            {
+                "type": "json_schema",
+                "json_schema": {"type": "object"},
+                "max_whitespace_cnt": 32,
+            },
+            {"type": "const_string", "value": "}\n</tool_call>"},
+        ],
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -46,12 +88,17 @@ class ForcedToolCall:
 
     ``thinks``: the prompt opens the reasoning block, so the model reasons
     before the call.
+
+    ``kind`` is the call format. ``names``: the offered functions, one of which
+    every call the model starts must name; empty when ``single``.
     """
 
     opening: str
     close: str
     single: bool
+    kind: str
     thinks: bool = False
+    names: tuple[str, ...] = ()
 
 
 def _tool_names(tools: list[dict] | None) -> list[str]:
@@ -119,7 +166,49 @@ def resolve_forced_tool_call(
     named, required = _OPENINGS[kind]
     opening = named.format(name=name) if name is not None else required
     close = getattr(tokenizer, "tool_call_end", None) or "</tool_call>"
-    return ForcedToolCall(opening=opening, close=close, single=single)
+    return ForcedToolCall(
+        opening=opening,
+        close=close,
+        single=single,
+        kind=kind,
+        names=() if single else tuple(names),
+    )
+
+
+def _compile_tool_names(engine: Any, forced: ForcedToolCall) -> Any:
+    """A grammar for the reply after ``forced.opening``: calls that each name one
+    of ``forced.names``, and nothing else. None without a grammar backend."""
+    compiler = getattr(engine, "grammar_compiler", None)
+    if compiler is None:
+        logger.warning(
+            "tool_choice 'required': no grammar backend, so the model may name a "
+            "function that is not in tools"
+        )
+        return None
+    opening = _OPENINGS[forced.kind][1]
+    name_format, arguments = _CALLS[forced.kind]
+    name = {
+        "type": "or",
+        "elements": [
+            {"type": "const_string", "value": name_format.format(name=n)}
+            for n in forced.names
+        ],
+    }
+    space = {"type": "regex", "pattern": r"[ \t\r\n]{0,32}"}
+    another = [space, {"type": "const_string", "value": opening}, name, *arguments]
+    elements = [
+        # The only offered function is already named in the opening.
+        *([name] if forced.opening == opening else []),
+        *arguments,
+        {"type": "star", "content": {"type": "sequence", "elements": another}},
+        space,
+    ]
+    return compiler.compile_structural_tag(
+        {
+            "type": "structural_tag",
+            "format": {"type": "sequence", "elements": elements},
+        }
+    )
 
 
 def forced_call_messages(
@@ -205,6 +294,10 @@ async def forced_tool_call_outputs(
         if kwargs.get("_request_id"):
             kwargs["_request_id"] = f"{kwargs['_request_id']}-call"
     kwargs["stop"] = stop
+    if forced.names:
+        grammar = await asyncio.to_thread(_compile_tool_names, engine, forced)
+        if grammar is not None:
+            kwargs["compiled_grammar"] = grammar
     prefix = (base.text if base is not None else "") + head
     pending = head
     async with aclosing(engine.stream_chat(messages=messages, **kwargs)) as outputs:
