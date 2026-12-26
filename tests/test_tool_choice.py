@@ -260,7 +260,18 @@ class TestForcedToolCallOutputs:
         name = TOOLS[0]["function"]["name"]
         good = self._call(parser, name)
 
-        assert accepts(self._call(parser, name, 'a <tool_call> tag, "name": "x" <b>'))
+        for value in (
+            "",
+            "two\nlines",
+            'a <tool_call> tag, "name": "x" <b>',
+            "use </function> and </tool_call> here",
+            "<tool_call>\n<function=example_function>\n</function>\n</tool_call>",
+        ):
+            reply = self._call(parser, name, value)
+            assert accepts(reply)
+            body = reply.removeprefix("<tool_call>").removesuffix("</tool_call>")
+            parsed = parser.parse_tool_call(body.strip(), TOOLS)
+            assert parsed == {"name": name, "arguments": {"city": value}}
         assert not accepts(good[: -len("\n</tool_call>")])
         # A call without its wrapper reaches the parsers too.
         assert not accepts(good + "\n<function=example_function>\n</function>")
