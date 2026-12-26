@@ -1936,6 +1936,7 @@ class VLMBatchedEngine(BaseEngine):
         self._loaded = False
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+        self._grammar_compiler_lock = threading.Lock()
         self._vision_cache = None
         self._vision_cache_enabled = True
         # Holds the loaded gemma4_assistant drafter when vlm_mtp_enabled.
@@ -2094,41 +2095,45 @@ class VLMBatchedEngine(BaseEngine):
             return None
         if self._grammar_compiler is not None:
             return self._grammar_compiler
-        if self._grammar_compiler_init_attempted:
-            return None
-        self._grammar_compiler_init_attempted = True
-        try:
-            from ..api.grammar import create_grammar_compiler
+        # Forced tool calls ask for it from worker threads. Build it once.
+        with self._grammar_compiler_lock:
+            if self._grammar_compiler is not None:
+                return self._grammar_compiler
+            if self._grammar_compiler_init_attempted:
+                return None
+            self._grammar_compiler_init_attempted = True
+            try:
+                from ..api.grammar import create_grammar_compiler
 
-            self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer,
-                self._vlm_model,
-                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
-            )
-            logger.info("GrammarCompiler initialized for %s", self._model_name)
-        except Exception:
-            from ..utils.install import get_install_method
+                self._grammar_compiler = create_grammar_compiler(
+                    self._tokenizer,
+                    self._vlm_model,
+                    stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
+                )
+                logger.info("GrammarCompiler initialized for %s", self._model_name)
+            except Exception:
+                from ..utils.install import get_install_method
 
-            method = get_install_method()
-            if method == "dmg":
-                logger.warning(
-                    "GrammarCompiler initialization failed for %s on the "
-                    "DMG build. The bundle ships xgrammar against a torch "
-                    "stub; this usually means the bundled xgrammar / tvm-"
-                    "ffi version drifted past what the stub covers.",
-                    self._model_name,
-                )
-            elif method == "homebrew":
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
-                )
-            else:
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Install with: pip install 'omlx[grammar]'"
-                )
-        return self._grammar_compiler
+                method = get_install_method()
+                if method == "dmg":
+                    logger.warning(
+                        "GrammarCompiler initialization failed for %s on the "
+                        "DMG build. The bundle ships xgrammar against a torch "
+                        "stub; this usually means the bundled xgrammar / tvm-"
+                        "ffi version drifted past what the stub covers.",
+                        self._model_name,
+                    )
+                elif method == "homebrew":
+                    logger.info(
+                        "Structured output requires xgrammar. "
+                        "Reinstall with: brew reinstall omlx --with-grammar"
+                    )
+                else:
+                    logger.info(
+                        "Structured output requires xgrammar. "
+                        "Install with: pip install 'omlx[grammar]'"
+                    )
+            return self._grammar_compiler
 
     @property
     def prefix_cache_enabled(self) -> bool:
