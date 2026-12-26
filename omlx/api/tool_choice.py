@@ -38,12 +38,26 @@ _OPENINGS = {
     ),
 }
 # A call after its opening, as grammar elements: the text around the function's
-# name, then the arguments and the call's end.
+# name, then the arguments and the call's end. Whatever a value holds is data,
+# tool-call markers included.
 _CALLS = {
     "qwen3_coder": (
         "={name}>",
         [
-            {"type": "any_text", "excludes": ["</function>"]},
+            {"type": "const_string", "value": "\n"},
+            {
+                "type": "star",
+                "content": {
+                    "type": "sequence",
+                    "elements": [
+                        {"type": "const_string", "value": "<parameter="},
+                        {"type": "any_text", "excludes": [">"]},
+                        {"type": "const_string", "value": ">\n"},
+                        {"type": "any_text", "excludes": ["\n</parameter>"]},
+                        {"type": "const_string", "value": "\n</parameter>\n"},
+                    ],
+                },
+            },
             {"type": "const_string", "value": "</function>\n</tool_call>"},
         ],
     ),
@@ -51,7 +65,11 @@ _CALLS = {
         '{name}", "arguments":',
         [
             {"type": "regex", "pattern": " ?"},
-            {"type": "json_schema", "json_schema": {"type": "object"}},
+            {
+                "type": "json_schema",
+                "json_schema": {"type": "object"},
+                "max_whitespace_cnt": 32,
+            },
             {"type": "const_string", "value": "}\n</tool_call>"},
         ],
     ),
