@@ -254,9 +254,9 @@ async def forced_tool_call_outputs(
             kwargs["_request_id"] = f"{kwargs['_request_id']}-call"
     kwargs["stop"] = stop
     if forced.names:
-        kwargs["compiled_grammar"] = await asyncio.to_thread(
-            _compile_tool_names, engine, forced
-        )
+        grammar = await asyncio.to_thread(_compile_tool_names, engine, forced)
+        if grammar is not None:
+            kwargs["compiled_grammar"] = grammar
     prefix = (base.text if base is not None else "") + head
     pending = head
     async with aclosing(engine.stream_chat(messages=messages, **kwargs)) as outputs:
