@@ -202,6 +202,47 @@ class TestForcedToolCallOutputs:
         assert outputs[-1].completion_tokens == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("parser", "good", "bad"),
+        [
+            (qwen3_coder, "=get_time>", "=example_function>"),
+            (json_tools, 'get_time"', 'example_function"'),
+        ],
+    )
+    async def test_required_limits_every_name_to_the_offered_tools(
+        self, parser, good, bad
+    ):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [chr(i) for i in range(128)] + ["<eos>"]
+        forced = resolve_forced_tool_call("required", TOOLS, _tokenizer(parser))
+        engine = FakeEngine(_stream(["x"]))
+        engine.grammar_compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, stop_token_ids=[128])
+        )
+
+        await _collect(engine, USER, forced, max_tokens=64)
+
+        def accepts(text):
+            matcher = xgr.GrammarMatcher(engine.calls[0]["compiled_grammar"])
+            return matcher.accept_string(text) and matcher.accept_token(128)
+
+        first = good + " anything </tool_call>\n"
+        assert accepts(first)
+        assert accepts(first + forced.opening + good + " more </tool_call>")
+        assert not accepts(bad)
+        assert not accepts(first + forced.opening + bad)
+
+    @pytest.mark.asyncio
+    async def test_no_grammar_when_the_opening_names_the_function(self):
+        forced = resolve_forced_tool_call(NAMED, TOOLS, _tokenizer())
+        engine = FakeEngine(_stream([CALL]))
+        engine.grammar_compiler = None
+
+        await _collect(engine, USER, forced, max_tokens=64)
+
+        assert "compiled_grammar" not in engine.calls[0]
+
+    @pytest.mark.asyncio
     async def test_required_does_not_stop_after_the_first_call(self):
         forced = resolve_forced_tool_call("required", TOOLS, _tokenizer())
         engine = FakeEngine(_stream(["=get_time>", CALL, "</tool_call>"]))
