@@ -771,7 +771,8 @@ def enabled(model: Any) -> bool:
     try:
         from omlx.custom_kernels.nax import is_nax_available
 
-        return bool(is_nax_available())
+        # Packing replaces the layers, so it must not start without the headers.
+        return bool(is_nax_available()) and mlx_include_dir() is not None
     except Exception:
         return False
 
