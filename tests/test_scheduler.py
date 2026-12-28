@@ -8850,6 +8850,90 @@ class TestStopStringsSkipReasoning:
 
         assert output_text == text
 
+    @pytest.mark.parametrize(
+        "prompt_opened, tokens, stops, finish_reason, text",
+        [
+            # Answer match keeps the reasoning and stops at the marker.
+            (
+                True,
+                [100, 201, 102, 103, 105, 106, 107],
+                ["END"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7 Use  ",
+            ),
+            # A marker only in reasoning, then a complete answer.
+            (
+                True,
+                [100, 106, 201, 102, 103, 104],
+                ["END"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9 END</think>\n\nThe answer is 7.",
+            ),
+            # Reasoning never closes; EOS ends it and the marker stays reasoning.
+            (
+                True,
+                [100, 106, 101],
+                ["END"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9 END 10",
+            ),
+            # A budget that ends in the answer is a length finish.
+            (
+                True,
+                [100, 201, 102, 103],
+                ["END"],
+                "length",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
+            ),
+            # A budget that ends in reasoning returns the reasoning.
+            (True, [100, 106], ["END"], "length", "Count: 1 2 3 4 5 6 7 8 9 END"),
+            # A stop straddling the close of the think block is not matched.
+            (
+                True,
+                [100, 201, 102, 103],
+                ["9</think>"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
+            ),
+            # Thinking off: the answer stop works without a reasoning block.
+            (False, [103, 104, 106, 107], ["END"], "stop", "The answer is 7. "),
+        ],
+    )
+    def test_answer_stop_matrix(
+        self, mock_model, prompt_opened, tokens, stops, finish_reason, text
+    ):
+        scheduler, _ = self._setup(mock_model, stops, needs_think_prefix=prompt_opened)
+        responses = [self._response(token) for token in tokens]
+        if finish_reason == "length":
+            responses[-1] = self._response(tokens[-1], "length")
+        else:
+            responses.append(self._response(scheduler.tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].finish_reason == finish_reason
+        assert outputs[-1].output_text == text
+        streamed = "".join(output.new_text for output in outputs)
+        assert streamed == ("<think>" if prompt_opened else "") + text
+
+    def test_answer_stop_split_utf8_is_held_and_removed(self, mock_model):
+        scheduler, _ = self._setup(mock_model, ["잠 END"], needs_think_prefix=True)
+        tokenizer = scheduler.tokenizer
+        scheduler._get_detokenizer = lambda request_id: (
+            scheduler._request_detokenizers.setdefault(
+                request_id,
+                _SplitUTF8StopSequenceDetokenizer(tokenizer),
+            )
+        )
+        responses = [self._response(token) for token in [100, 201, 20, 21, 106]]
+        responses.append(self._response(tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].output_text == "Count: 1 2 3 4 5 6 7 8 9</think>"
+        streamed = "".join(output.new_text for output in outputs)
+        assert streamed == "<think>Count: 1 2 3 4 5 6 7 8 9</think>"
+
     def test_token_matcher_skips_only_the_leading_think_block(self, mock_model):
         scheduler, request = self._setup(mock_model, [">>>>>>> UPDATED"])
         stop = list(_StopSequenceTokenizer.stop_tokens)
