@@ -435,6 +435,8 @@ class _StopOutputState:
     search_start: int = 0  # Streaming detokenizer text.
     visible_start: int = 0  # Parser visible text.
     answer_token_start: int = 0  # Output token ids.
+    # Set when the output parser session, not ``think``, marks reasoning.
+    parser_reasoning: bool = False
     # A reasoning request has shown no answer text but whitespace so far.
     answer_blank: bool = False
 
@@ -8733,13 +8735,20 @@ class Scheduler:
                 string_sequences.append(list(token_sequence))
                 stop_sequence_strings[token_sequence] = stop_str
 
-        # Stop strings skip the leading think block (#3943) on APIs that
-        # return reasoning separately. Other requests match as before.
+        # Stop strings skip reasoning (#3943) on APIs that return it
+        # separately. Other requests match as before.
         think = None
+        parser_reasoning = False
         if string_sequences and request.sampling_params.stop_skips_reasoning:
-            think = self._stop_think_tracker(request)
+            factory = getattr(self, "_output_parser_factory", None)
+            parser_reasoning = getattr(factory, "session_tracks_reasoning", False)
+            if not parser_reasoning:
+                think = self._stop_think_tracker(request)
 
-        if think is not None:
+        if parser_reasoning:
+            # No token marks the reasoning, so only the text matcher can skip it.
+            string_sequences = []
+        elif think is not None:
             # Only the text matcher can tell whitespace that opens the answer
             # from whitespace inside it.
             string_sequences = [
@@ -8753,7 +8762,8 @@ class Scheduler:
         request._stop_output_state = _StopOutputState(  # type: ignore[attr-defined]
             strings=stop_sequence_strings,
             think=copy.copy(think) if think is not None else None,
-            answer_blank=think is not None,
+            parser_reasoning=parser_reasoning,
+            answer_blank=parser_reasoning or think is not None,
         )
 
         if think is not None:
@@ -15157,6 +15167,7 @@ class Scheduler:
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
+            reasoning_was_open = getattr(parser_session, "reasoning_open", False)
 
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
@@ -15218,6 +15229,10 @@ class Scheduler:
                         stop_state.search_start = len(detokenizer.text)
                 else:
                     in_reasoning = think.in_thinking
+            elif stop_state is not None and stop_state.parser_reasoning:
+                in_reasoning = reasoning_was_open or parser_session.reasoning_open
+                if in_reasoning:
+                    stop_state.visible_start = len(request.output_text)
             if stop_strs and not in_reasoning and (not is_stop or new_text):
                 if parser_session is not None:
                     state = getattr(request, "_stop_output_state", None)
@@ -15431,7 +15446,16 @@ class Scheduler:
                                     ]
                                 )
                             )
-                    blank_from = answer_start if think is not None else None
+                    elif stop_state is not None and stop_state.parser_reasoning:
+                        answer_start = (
+                            len(output.output_text)
+                            if in_reasoning
+                            else stop_state.visible_start
+                        )
+                    separated = think is not None or (
+                        stop_state is not None and stop_state.parser_reasoning
+                    )
+                    blank_from = answer_start if separated else None
                     matches = [
                         _find_stop(output.output_text, ss, answer_start, blank_from)
                         for ss in request.sampling_params.stop or []

@@ -90,6 +90,9 @@ class OutputParserFactory:
     thinking_end_trailing_text: str | None = None
     # Alternative (open, close) pairs when the prompt selects one of several.
     thinking_marker_pairs: tuple[tuple[str, str], ...] = ()
+    # The channel protocol marks reasoning, not think tokens: sessions
+    # report it as ``reasoning_open``.
+    session_tracks_reasoning: bool = False
     # Marker strings that must survive special-token stripping so the
     # parser session can see them in the text stream.  Engines that strip
     # special tokens during detokenization (e.g. the serial diffusion
@@ -1663,6 +1666,7 @@ def detect_output_parser(
             ),
             stop_token_ids=muse_stop_ids,
             thinking_start_output_text="<think>",
+            session_tracks_reasoning=True,
             # A forced thinking close ends the reasoning message and opens
             # the visible-answer message.
             thinking_end_text=_MUSE_EOM,

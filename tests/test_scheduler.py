@@ -33,6 +33,7 @@ from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import muse_glimmer as muse_glimmer_module
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
@@ -9111,6 +9112,53 @@ class TestStopStringsSkipReasoning:
 
         assert output_text.endswith("</think>\n\n\nThe answer is 7.")
         assert streamed.endswith("\n\nThe answer is 7.")
+
+    @pytest.mark.parametrize(
+        "tokens, stops, output",
+        [
+            # The stop matches in the answer, not in the reasoning.
+            (
+                [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                ["17"],
+                "<think>let me 17 is </think>Paris is ",
+            ),
+            # Reasoning cut off by EOS: the closing marker is not an answer.
+            ([1, 2, 3, 4], ["think"], "<think>let me 17 is </think>"),
+        ],
+    )
+    def test_muse_reasoning_channel_is_skipped(
+        self, mock_model, monkeypatch, tokens, stops, output
+    ):
+        class _MuseTokenizer(_StopSequenceTokenizer):
+            eos_token_id = 10
+            pieces = {
+                1: " to=self",
+                2: "<|message|>",
+                3: "let me ",
+                4: "17 is ",
+                5: "<|eom|>",
+                6: "<|start|>",
+                7: "assistant to=user",
+                8: "<|message|>",
+                9: "Paris is 17.",
+                10: "",
+            }
+
+        factory = output_parser_module.detect_output_parser(
+            "Muse-Glimmer-30B", _MuseTokenizer(), {"model_type": "muse_glimmer"}
+        )
+        scheduler, _ = self._setup(
+            mock_model, stops, tokenizer=_MuseTokenizer(), factory=factory
+        )
+        monkeypatch.setattr(
+            muse_glimmer_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = factory.create_session(scheduler.tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        assert self._run(scheduler, tokens) == (output, output)
 
     @pytest.mark.parametrize(
         "stops, answer", [(["10"], "The answer is 7."), (["7"], "The answer is ")]
