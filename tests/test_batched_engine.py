@@ -1033,6 +1033,25 @@ class TestBatchedEngineSpecPrefillForwarding:
         assert params.ignore_eos is ignore_eos
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_skips_reasoning", [False, True])
+    async def test_generate_forwards_stop_skips_reasoning(self, stop_skips_reasoning):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._engine = SimpleNamespace(
+            generate=AsyncMock(return_value=self._fake_output())
+        )
+
+        await engine.generate(
+            "a prompt", stop=["17"], stop_skips_reasoning=stop_skips_reasoning
+        )
+
+        params = engine._engine.generate.call_args.kwargs["sampling_params"]
+        assert params.stop == ["17"]
+        assert params.stop_skips_reasoning is stop_skips_reasoning
+
+    @pytest.mark.asyncio
     async def test_generate_forwards_tools(self):
         from omlx.engine.batched import BatchedEngine
 
