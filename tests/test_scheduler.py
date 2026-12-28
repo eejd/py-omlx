@@ -9092,9 +9092,7 @@ class TestStopStringsSkipReasoning:
         assert analysis in streamed
         assert streamed.endswith(answer)
 
-    def test_harmony_close_marker_is_not_an_answer_match(
-        self, mock_model, monkeypatch
-    ):
+    def test_harmony_close_marker_is_not_an_answer_match(self, mock_model, monkeypatch):
         # The close marker's newline is reasoning, so "\nAnswer" never matches.
         output_text, streamed = self._harmony_run(
             mock_model, monkeypatch, ["\nAnswer"], "Answer here"

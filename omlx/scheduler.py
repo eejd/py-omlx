@@ -15250,7 +15250,9 @@ class Scheduler:
                     floor = stop_state.search_start if stop_state is not None else 0
                 prev_len = len(full_text) - len(new_text)
                 blank_from = (
-                    floor if stop_state is not None and stop_state.answer_blank else None
+                    floor
+                    if stop_state is not None and stop_state.answer_blank
+                    else None
                 )
                 matches = [
                     _find_stop(
