@@ -60,6 +60,7 @@ from omlx.scheduler import (
     _VLMMTPDecodeState,
 )
 from omlx.utils import metal_sync
+from tests.test_output_parser import _install_fake_melody
 
 
 def test_boundary_snapshot_provider_removes_failed_promotion(tmp_path):
@@ -8716,6 +8717,7 @@ class TestStopStringsSkipReasoning:
         105: " Use ",
         106: " END",
         107: " more",
+        108: "\n\nThe",
     }
 
     def _setup(
@@ -8910,6 +8912,22 @@ class TestStopStringsSkipReasoning:
                 ["\n\n"],
                 "stop",
                 "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
+            ),
+            # A budget ending on the first answer token keeps its blank lines.
+            (
+                True,
+                [100, 201, 108],
+                ["\n\n"],
+                "length",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe",
+            ),
+            # The same while another stop's prefix still holds those lines.
+            (
+                True,
+                [100, 201, 108, 103],
+                ["\n\n", "Then"],
+                "length",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nTheThe answer is 7",
             ),
             # Thinking off: the answer stop works without a reasoning block.
             (False, [103, 104, 106, 107], ["END"], "stop", "The answer is 7. "),
@@ -9152,6 +9170,46 @@ class TestStopStringsSkipReasoning:
             muse_glimmer_module,
             "create_streaming_detokenizer",
             lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = factory.create_session(scheduler.tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        assert self._run(scheduler, tokens) == (output, output)
+
+    @pytest.mark.parametrize(
+        "tokens, stops, output",
+        [
+            # Matches in the answer only, from the chunk that closes reasoning.
+            ([1, 2, 3], ["17"], "<think>\n17 is </think>\nParis is "),
+            ([1, 4], ["17"], "<think>\n17 is </think>\nParis is "),
+            # The newline of the close marker is not an answer match.
+            ([1, 2], ["\n"], "<think>\n17 is </think>\nParis "),
+            # Reasoning cut off by EOS: the closing marker is not an answer.
+            ([1], ["think"], "<think>\n17 is </think>\n"),
+        ],
+    )
+    def test_cohere_reasoning_is_skipped(
+        self, mock_model, monkeypatch, tokens, stops, output
+    ):
+        class _CohereTokenizer(_StopSequenceTokenizer):
+            pieces = {
+                1: "R:17 is ",
+                2: "C:Paris ",
+                3: "C:is 17.",
+                4: "C:Paris is 17.",
+            }
+
+        _install_fake_melody(monkeypatch)
+        monkeypatch.setattr(
+            output_parser_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        factory = output_parser_module.detect_output_parser(
+            "North-Mini-Code", _CohereTokenizer(), {"model_type": "cohere2_moe"}
+        )
+        scheduler, _ = self._setup(
+            mock_model, stops, tokenizer=_CohereTokenizer(), factory=factory
         )
         session = factory.create_session(scheduler.tokenizer)
         scheduler._get_output_parser_session = lambda request_id: session

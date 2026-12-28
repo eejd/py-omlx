@@ -15168,10 +15168,12 @@ class Scheduler:
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
             reasoning_was_open = getattr(parser_session, "reasoning_open", False)
+            answer_chars = None
 
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
                 new_text = parser_result.stream_text
+                answer_chars = parser_result.answer_chars
                 if parser_result.visible_text:
                     request.output_text += parser_result.visible_text
 
@@ -15230,9 +15232,13 @@ class Scheduler:
                 else:
                     in_reasoning = think.in_thinking
             elif stop_state is not None and stop_state.parser_reasoning:
-                in_reasoning = reasoning_was_open or parser_session.reasoning_open
-                if in_reasoning:
-                    stop_state.visible_start = len(request.output_text)
+                if answer_chars is not None:
+                    # The chunk closes reasoning and goes on into the answer.
+                    stop_state.visible_start = len(request.output_text) - answer_chars
+                else:
+                    in_reasoning = reasoning_was_open or parser_session.reasoning_open
+                    if in_reasoning:
+                        stop_state.visible_start = len(request.output_text)
             if stop_strs and not in_reasoning and (not is_stop or new_text):
                 if parser_session is not None:
                     state = getattr(request, "_stop_output_state", None)
@@ -15243,6 +15249,9 @@ class Scheduler:
                     )
                     full_text = pending_text + new_text
                     floor = 0
+                    if stop_state is not None and stop_state.parser_reasoning:
+                        answered = len(request.output_text) - stop_state.visible_start
+                        floor = max(0, len(full_text) - answered)
                 else:
                     full_text = (
                         detokenizer.text if detokenizer is not None else new_text
@@ -15268,8 +15277,12 @@ class Scheduler:
                     response.finish_reason = "stop"
                     stop_prefix_chars = max(0, prev_len - match)
                     new_text = new_text[: max(0, match - prev_len)]
-            if stop_state is not None and not in_reasoning and new_text.strip():
-                stop_state.answer_blank = False
+            if stop_state is not None and not in_reasoning:
+                answer_text = (
+                    new_text if answer_chars is None else new_text[-answer_chars:]
+                )
+                if answer_text.strip():
+                    stop_state.answer_blank = False
 
             # Prepend <think> tag for first chunk if this is a reasoning model.
             # Protocol parsers may expose a normalized prefix when their prompt
@@ -15353,6 +15366,8 @@ class Scheduler:
                 output.finish_reason = response.finish_reason
                 finished_ids.add(request_id)
 
+                # The stop matcher has already read this much of the chunk.
+                scanned_chars = len(output.new_text)
                 if parser_session is not None:
                     notify = getattr(parser_session, "notify_finish_reason", None)
                     if callable(notify):
@@ -15412,9 +15427,23 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
-                    blank_from = 0 if state is not None and state.answer_blank else None
+                    floor = 0
+                    if state is not None and state.parser_reasoning:
+                        answered = len(request.output_text) - state.visible_start
+                        floor = max(0, len(final_text) - answered)
+                    blank_from = (
+                        floor if state is not None and state.answer_blank else None
+                    )
+                    # Held and scanned text was already searched, so only a
+                    # match reaching into what finalization added is new.
+                    scanned = len(pending_text) + scanned_chars
                     matches = [
-                        _find_stop(final_text, ss, 0, blank_from)
+                        _find_stop(
+                            final_text,
+                            ss,
+                            max(floor, scanned - len(ss) + 1),
+                            blank_from,
+                        )
                         for ss in stop_strs
                         if ss
                     ]

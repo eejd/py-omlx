@@ -333,30 +333,59 @@ def test_chat_payload_without_thinking_budget_leaves_template_kwargs_untouched()
     assert payload["chat_template_kwargs"] == {"reasoning_effort": "low"}
 
 
+class _ReasoningTokenizer:
+    has_thinking = True
+    think_end = "</think>"
+
+    def __init__(self, honors_thinking_off: bool = True):
+        self.honors_thinking_off = honors_thinking_off
+
+    def apply_chat_template(self, messages, **kwargs):
+        if self.honors_thinking_off and kwargs.get("enable_thinking") is False:
+            return "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        return "<|im_start|>assistant\n<think>\n"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type, tokenizer, enable_thinking, refused",
+    [
+        ("qwen3_5", _ReasoningTokenizer(), None, True),
+        ("qwen3_5", _ReasoningTokenizer(), False, False),
+        # The template ignores the flag and still opens reasoning.
+        ("qwen3_5", _ReasoningTokenizer(honors_thinking_off=False), False, True),
+        # gpt-oss reasons in a channel, and the flag does not turn it off.
+        ("gpt_oss", SimpleNamespace(has_thinking=False), False, True),
+        ("llama", SimpleNamespace(has_thinking=False), None, False),
+    ],
+)
 async def test_distributed_chat_refuses_stop_while_the_model_can_reason(
-    monkeypatch,
+    monkeypatch, model_type, tokenizer, enable_thinking, refused
 ):
     engine = DistributedBatchedEngine(_deployment())
-    engine._tokenizer = SimpleNamespace(has_thinking=True)
+    engine._tokenizer = tokenizer
+    engine._model_type = model_type
 
     async def healthy() -> None:
         return None
 
     monkeypatch.setattr(engine, "_require_healthy_cluster", healthy)
-    messages = [{"role": "user", "content": "hi"}]
-    request = {"stop": ["17"], "stop_skips_reasoning": True}
-
-    with pytest.raises(InvalidRequestError) as refused:
-        await engine.preflight_chat(messages, **request)
-    assert refused.value.field == "stop"
-
-    # Without reasoning the cluster's stop words only see the answer.
-    await engine.preflight_chat(
-        messages, **request, chat_template_kwargs={"enable_thinking": False}
+    template_kwargs = (
+        {} if enable_thinking is None else {"enable_thinking": enable_thinking}
     )
-    engine._tokenizer = SimpleNamespace(has_thinking=False)
-    await engine.preflight_chat(messages, **request)
+    preflight = engine.preflight_chat(
+        [{"role": "user", "content": "hi"}],
+        stop=["17"],
+        stop_skips_reasoning=True,
+        chat_template_kwargs=template_kwargs,
+    )
+
+    if refused:
+        with pytest.raises(InvalidRequestError) as error:
+            await preflight
+        assert error.value.field == "stop"
+    else:
+        await preflight
 
 
 def test_completion_payload_folds_thinking_budget_into_chat_template_kwargs():

@@ -50,6 +50,9 @@ class OutputParserTokenResult:
     visible_text: str = ""
     is_stop: bool = False
     record_token: bool | None = None
+    # Trailing characters of ``stream_text`` that are answer, when the chunk
+    # also carries the end of the reasoning.
+    answer_chars: int | None = None
 
 
 @dataclass
@@ -1204,6 +1207,10 @@ class Cohere2MoeOutputParserSession:
     def _decode_token(self, token_id: int) -> str:
         return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
+    @property
+    def reasoning_open(self) -> bool:
+        return self._thinking_started and not self._thinking_closed
+
     def _accumulate_tool_calls(self, tool_calls: list[Any]) -> None:
         for tool_call in tool_calls:
             index = int(getattr(tool_call, "index", 0) or 0)
@@ -1245,12 +1252,16 @@ class Cohere2MoeOutputParserSession:
         if not decoded_text:
             return OutputParserTokenResult(record_token=True)
 
+        was_open = self.reasoning_open
         result = self._melody.write_decoded(decoded_text)
         stream_text, visible_text = self._apply_melody_result(result)
+        content = getattr(result, "content", None)
+        closed = content and (was_open or getattr(result, "reasoning", None))
         return OutputParserTokenResult(
             stream_text=stream_text,
             visible_text=visible_text,
             record_token=True,
+            answer_chars=len(content) if closed else None,
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
@@ -1610,6 +1621,7 @@ def detect_output_parser(
             ),
             stop_token_ids=set(),
             thinking_end_text="</think>",
+            session_tracks_reasoning=True,
         )
 
     if _is_inkling_model(model_name, model_config):

@@ -286,7 +286,7 @@ On routes that return reasoning separately (`/v1/chat/completions` and `/v1/mess
 
 A response that ends inside its reasoning has no stop match. If the token limit cut it off, the text is returned as reasoning. If the model ended the turn without writing its closing `</think>` tag, oMLX returns the text as the answer, including any stop string in it.
 
-Two backends differ. [Distributed inference](docs/experimental/distributed-cluster.md) rejects stop strings while the model can reason. [Splash](docs/Splash.md) receives them unchanged and applies its own matching, so the above does not cover it.
+Two backends differ. [Distributed inference](docs/experimental/distributed-cluster.md) rejects stop strings for gpt-oss, and for think-tag models unless the prompt already closes the think block; it does not detect other channel formats. [Splash](docs/Splash.md) receives them unchanged and applies its own matching, so the above does not cover it.
 
 | Endpoint | Description |
 |----------|-------------|
