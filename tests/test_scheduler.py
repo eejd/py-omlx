@@ -8891,7 +8891,22 @@ class TestStopStringsSkipReasoning:
             (
                 True,
                 [100, 201, 102, 103],
-                ["9</think>"],
+                ["</think>\n\nThe"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
+            ),
+            # The blank lines that open the answer are not an answer match.
+            (
+                True,
+                [100, 201, 102, 103],
+                ["\n\n"],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
+            ),
+            (
+                True,
+                [100, 201, 102, 103, 102, 107],
+                ["\n\n"],
                 "stop",
                 "Count: 1 2 3 4 5 6 7 8 9</think>\n\nThe answer is 7",
             ),
@@ -9008,6 +9023,12 @@ class TestStopStringsSkipReasoning:
             tracker.advance(token)
         assert not tracker.in_thinking
 
+    def test_whitespace_stop_is_left_to_the_text_matcher(self, mock_model):
+        scheduler, request = self._setup(mock_model, ["\n\n"], needs_think_prefix=True)
+        matcher = scheduler._build_state_machine(request).matcher()
+        # The stop encodes to 99, which here opens the answer.
+        assert not any([matcher.advance(token) for token in (201, 99)])
+
     def _harmony_run(self, mock_model, monkeypatch, stops, answer_text):
         encoding = load_harmony_gpt_oss_encoding()
 
@@ -9080,6 +9101,16 @@ class TestStopStringsSkipReasoning:
 
         assert output_text.endswith("</think>\nAnswer here")
         assert streamed.endswith("Answer here")
+
+    def test_harmony_leading_whitespace_is_not_an_answer_match(
+        self, mock_model, monkeypatch
+    ):
+        output_text, streamed = self._harmony_run(
+            mock_model, monkeypatch, ["\n\n"], "\n\nThe answer is 7."
+        )
+
+        assert output_text.endswith("</think>\n\n\nThe answer is 7.")
+        assert streamed.endswith("\n\nThe answer is 7.")
 
     @pytest.mark.parametrize(
         "stops, answer", [(["10"], "The answer is 7."), (["7"], "The answer is ")]

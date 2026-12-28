@@ -410,6 +410,19 @@ class _ReasoningAwareMatcher:
         return self._strings.advance(token) or hit
 
 
+def _find_stop(text: str, stop: str, start: int, blank_from: int | None) -> int:
+    """``text.find(stop, start)`` that skips matches made only of whitespace
+    opening the answer at ``blank_from``."""
+    pos = text.find(stop, start)
+    while (
+        pos >= 0
+        and blank_from is not None
+        and text[blank_from : pos + len(stop)].isspace()
+    ):
+        pos = text.find(stop, pos + 1)
+    return pos
+
+
 @dataclass
 class _StopOutputState:
     """Request-local output held while it can still match a stop string."""
@@ -422,6 +435,8 @@ class _StopOutputState:
     search_start: int = 0  # Streaming detokenizer text.
     visible_start: int = 0  # Parser visible text.
     answer_token_start: int = 0  # Output token ids.
+    # A reasoning request has shown no answer text but whitespace so far.
+    answer_blank: bool = False
 
 
 def _safe_sync_stream(stream=None):
@@ -8724,11 +8739,21 @@ class Scheduler:
         if string_sequences and request.sampling_params.stop_skips_reasoning:
             think = self._stop_think_tracker(request)
 
+        if think is not None:
+            # Only the text matcher can tell whitespace that opens the answer
+            # from whitespace inside it.
+            string_sequences = [
+                list(seq)
+                for seq, stop_str in stop_sequence_strings.items()
+                if not stop_str.isspace()
+            ]
+
         # Response-side buffering is request-local so normal completion,
         # retry, and cleanup paths do not need any new scheduler lifecycle.
         request._stop_output_state = _StopOutputState(  # type: ignore[attr-defined]
             strings=stop_sequence_strings,
             think=copy.copy(think) if think is not None else None,
+            answer_blank=think is not None,
         )
 
         if think is not None:
@@ -15209,8 +15234,13 @@ class Scheduler:
                     )
                     floor = stop_state.search_start if stop_state is not None else 0
                 prev_len = len(full_text) - len(new_text)
+                blank_from = (
+                    floor if stop_state is not None and stop_state.answer_blank else None
+                )
                 matches = [
-                    full_text.find(ss, max(floor, prev_len - len(ss) + 1))
+                    _find_stop(
+                        full_text, ss, max(floor, prev_len - len(ss) + 1), blank_from
+                    )
                     for ss in stop_strs
                     if ss
                 ]
@@ -15221,6 +15251,8 @@ class Scheduler:
                     response.finish_reason = "stop"
                     stop_prefix_chars = max(0, prev_len - match)
                     new_text = new_text[: max(0, match - prev_len)]
+            if stop_state is not None and not in_reasoning and new_text.strip():
+                stop_state.answer_blank = False
 
             # Prepend <think> tag for first chunk if this is a reasoning model.
             # Protocol parsers may expose a normalized prefix when their prompt
@@ -15363,7 +15395,12 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
-                    matches = [final_text.find(ss) for ss in stop_strs if ss]
+                    blank_from = 0 if state is not None and state.answer_blank else None
+                    matches = [
+                        _find_stop(final_text, ss, 0, blank_from)
+                        for ss in stop_strs
+                        if ss
+                    ]
                     cut = min((pos for pos in matches if pos >= 0), default=None)
                     if cut is not None:
                         is_stop = True
@@ -15394,8 +15431,9 @@ class Scheduler:
                                     ]
                                 )
                             )
+                    blank_from = answer_start if think is not None else None
                     matches = [
-                        output.output_text.find(ss, answer_start)
+                        _find_stop(output.output_text, ss, answer_start, blank_from)
                         for ss in request.sampling_params.stop or []
                         if ss
                     ]
