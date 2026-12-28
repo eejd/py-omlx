@@ -285,6 +285,9 @@ SSH options. The registry is written atomically with mode `0600`.
 - DFlash, SpecPrefill, MTP, VLM MTP, TurboQuant KV, thinking budgets, guided
   grammar, and `logit_bias` are rejected for a distributed deployment rather
   than ignored.
+- Chat and Anthropic requests with stop strings are rejected (400, `stop`) when
+  the model has `<think>` reasoning and thinking is not turned off with
+  `enable_thinking: false`: the cluster would match them inside the reasoning.
 - The first GUI activation flow intentionally supports two Macs. The schema,
   planner, launcher, and runtime support up to 64 ranks; a multi-peer GUI is
   follow-up work.

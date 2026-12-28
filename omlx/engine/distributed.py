@@ -2055,6 +2055,20 @@ raise SystemExit(2)
                 "only.",
                 field="messages",
             )
+        # Rank-zero's mlx-lm server applies stop words before it splits off
+        # reasoning, so a stop could end the reply inside it.
+        if (
+            kwargs.get("stop")
+            and kwargs.get("stop_skips_reasoning")
+            and getattr(self._tokenizer, "has_thinking", False)
+            and (kwargs.get("chat_template_kwargs") or {}).get("enable_thinking")
+            is not False
+        ):
+            raise InvalidRequestError(
+                "Stop sequences are not supported by distributed inference while "
+                "the model can reason. Turn thinking off or omit them.",
+                field="stop",
+            )
         self._validate_request_features(kwargs)
         await self._require_healthy_cluster()
         return None

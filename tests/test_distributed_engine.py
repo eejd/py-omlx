@@ -333,6 +333,32 @@ def test_chat_payload_without_thinking_budget_leaves_template_kwargs_untouched()
     assert payload["chat_template_kwargs"] == {"reasoning_effort": "low"}
 
 
+@pytest.mark.asyncio
+async def test_distributed_chat_refuses_stop_while_the_model_can_reason(
+    monkeypatch,
+):
+    engine = DistributedBatchedEngine(_deployment())
+    engine._tokenizer = SimpleNamespace(has_thinking=True)
+
+    async def healthy() -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_require_healthy_cluster", healthy)
+    messages = [{"role": "user", "content": "hi"}]
+    request = {"stop": ["17"], "stop_skips_reasoning": True}
+
+    with pytest.raises(InvalidRequestError) as refused:
+        await engine.preflight_chat(messages, **request)
+    assert refused.value.field == "stop"
+
+    # Without reasoning the cluster's stop words only see the answer.
+    await engine.preflight_chat(
+        messages, **request, chat_template_kwargs={"enable_thinking": False}
+    )
+    engine._tokenizer = SimpleNamespace(has_thinking=False)
+    await engine.preflight_chat(messages, **request)
+
+
 def test_completion_payload_folds_thinking_budget_into_chat_template_kwargs():
     engine = DistributedBatchedEngine(_deployment())
     payload = engine._completion_payload(
