@@ -8934,6 +8934,44 @@ class TestStopStringsSkipReasoning:
         streamed = "".join(output.new_text for output in outputs)
         assert streamed == "<think>Count: 1 2 3 4 5 6 7 8 9</think>"
 
+    @pytest.mark.parametrize(
+        "close_piece, stops, tokens, finish_reason, text",
+        [
+            # A stop inside the close marker does not end a reasoning-only output.
+            (
+                "</think>",
+                [">"],
+                [100, 201],
+                "stop",
+                "Count: 1 2 3 4 5 6 7 8 9</think>",
+            ),
+            (
+                "</think>",
+                [">"],
+                [100, 201],
+                "length",
+                "Count: 1 2 3 4 5 6 7 8 9</think>",
+            ),
+        ],
+    )
+    def test_close_marker_is_not_an_answer_match(
+        self, mock_model, close_piece, stops, tokens, finish_reason, text
+    ):
+        scheduler, _ = self._setup(mock_model, stops, needs_think_prefix=True)
+        scheduler.tokenizer.pieces[201] = close_piece
+        responses = [self._response(token) for token in tokens]
+        if finish_reason == "length":
+            responses[-1] = self._response(tokens[-1], "length")
+        else:
+            responses.append(self._response(scheduler.tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].finish_reason == finish_reason
+        assert outputs[-1].output_text == text
+        streamed = "".join(output.new_text for output in outputs)
+        assert streamed == "<think>" + text
+
     def test_token_matcher_skips_only_the_leading_think_block(self, mock_model):
         scheduler, request = self._setup(mock_model, [">>>>>>> UPDATED"])
         stop = list(_StopSequenceTokenizer.stop_tokens)
@@ -8970,12 +9008,7 @@ class TestStopStringsSkipReasoning:
             tracker.advance(token)
         assert not tracker.in_thinking
 
-    @pytest.mark.parametrize(
-        "stops, answer", [(["10"], "The answer is 7."), (["7"], "The answer is ")]
-    )
-    def test_harmony_analysis_channel_is_skipped(
-        self, mock_model, monkeypatch, stops, answer
-    ):
+    def _harmony_run(self, mock_model, monkeypatch, stops, answer_text):
         encoding = load_harmony_gpt_oss_encoding()
 
         def ids(text):
@@ -8986,7 +9019,7 @@ class TestStopStringsSkipReasoning:
             *ids("<|channel|>analysis<|message|>"),
             *ids(analysis),
             *ids("<|end|><|start|>assistant<|channel|>final<|message|>"),
-            *ids("The answer is 7."),
+            *ids(answer_text),
         ]
 
         text_pieces = {token: encoding.decode([token]) for token in tokens}
@@ -9019,12 +9052,34 @@ class TestStopStringsSkipReasoning:
         session = output_parser_module.HarmonyOutputParserSession(scheduler.tokenizer)
         scheduler._get_output_parser_session = lambda request_id: session
 
-        output_text, streamed = self._run(scheduler, tokens)
+        return self._run(scheduler, tokens)
+
+    @pytest.mark.parametrize(
+        "stops, answer", [(["10"], "The answer is 7."), (["7"], "The answer is ")]
+    )
+    def test_harmony_analysis_channel_is_skipped(
+        self, mock_model, monkeypatch, stops, answer
+    ):
+        output_text, streamed = self._harmony_run(
+            mock_model, monkeypatch, stops, "The answer is 7."
+        )
+        analysis = "Count: 1 2 3 4 5 6 7 8 9 10"
 
         # Non-streaming responses read the reasoning from this prefix.
         assert output_text == f"<think>\n{analysis}\n</think>\n{answer}"
         assert analysis in streamed
         assert streamed.endswith(answer)
+
+    def test_harmony_close_marker_is_not_an_answer_match(
+        self, mock_model, monkeypatch
+    ):
+        # The close marker's newline is reasoning, so "\nAnswer" never matches.
+        output_text, streamed = self._harmony_run(
+            mock_model, monkeypatch, ["\nAnswer"], "Answer here"
+        )
+
+        assert output_text.endswith("</think>\nAnswer here")
+        assert streamed.endswith("Answer here")
 
     @pytest.mark.parametrize(
         "stops, answer", [(["10"], "The answer is 7."), (["7"], "The answer is ")]

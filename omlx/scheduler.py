@@ -8769,6 +8769,7 @@ class Scheduler:
         response: Any,
         output: RequestOutput,
         stop_prefix_chars: int | None = None,
+        in_reasoning: bool = False,
     ) -> list[RequestOutput]:
         """Suppress every output chunk belonging to a matched stop sequence.
 
@@ -8782,7 +8783,7 @@ class Scheduler:
             return [output]
 
         pending = state.pending
-        if state.think is not None and state.think.in_thinking:
+        if in_reasoning:
             # Reasoning streams as it comes: nothing in it can match a stop
             # string, so no prefix is held back and a held one is released.
             ready = [pending_output for _, pending_output in pending]
@@ -15354,11 +15355,7 @@ class Scheduler:
                 # Finalization may release a parser marker or incomplete UTF-8
                 # text. Apply the same stop boundary before flushing that text,
                 # unless the output ended inside its think block.
-                if (
-                    stop_strs
-                    and stop_prefix_chars is None
-                    and not (think is not None and think.in_thinking)
-                ):
+                if stop_strs and stop_prefix_chars is None and not in_reasoning:
                     state = getattr(request, "_stop_output_state", None)
                     pending_text = (
                         "".join(chunk.new_text for _, chunk in state.pending)
@@ -15464,7 +15461,7 @@ class Scheduler:
 
             outputs.extend(
                 self._buffer_stop_sequence_output(
-                    request, response, output, stop_prefix_chars
+                    request, response, output, stop_prefix_chars, in_reasoning
                 )
             )
 
