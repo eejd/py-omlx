@@ -38,7 +38,11 @@ from ..model_settings import a8_prefill_on, ced_prefill_on
 from ..patches.deepseek_v41.processing import (
     install_tokenizer_protocol as install_deepseek_v41_tokenizer_protocol,
 )
-from ..reasoning_effort import _fallback_candidate, _normalized_input
+from ..reasoning_effort import (
+    _fallback_candidate,
+    _normalized_input,
+    apply_chat_template_with_reasoning_effort_fallback,
+)
 from .base import GenerationOutput
 from .batched import BatchedEngine
 
@@ -2046,6 +2050,23 @@ raise SystemExit(2)
                     self._peer_reach = cached
         return cached[1]
 
+    def _prompt_closes_reasoning(
+        self, messages: list[dict[str, Any]], kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether the rank's generation prompt ends with a closed think block."""
+        prompt = apply_chat_template_with_reasoning_effort_fallback(
+            self._tokenizer,
+            # Some tokenizer protocols rewrite the messages they render.
+            [dict(message) for message in messages],
+            {
+                **(kwargs.get("chat_template_kwargs") or {}),
+                "tools": kwargs.get("tools"),
+                "add_generation_prompt": True,
+                "tokenize": False,
+            },
+        )
+        return prompt.rstrip().endswith(self._tokenizer.think_end)
+
     async def preflight_chat(
         self, messages: list[dict[str, Any]], *args: Any, **kwargs: Any
     ) -> None:
@@ -2060,6 +2081,23 @@ raise SystemExit(2)
                 "model runs on a cluster. The cluster serves its text model "
                 "only.",
                 field="messages",
+            )
+        # Rank-zero's mlx-lm server applies stop words before it splits off
+        # reasoning, so a stop could end the reply inside it. gpt-oss always
+        # reasons, in a channel mlx-lm does not report as thinking.
+        if (
+            kwargs.get("stop")
+            and kwargs.get("stop_skips_reasoning")
+            and (
+                self._model_type == "gpt_oss"
+                or getattr(self._tokenizer, "has_thinking", False)
+                and not self._prompt_closes_reasoning(messages, kwargs)
+            )
+        ):
+            raise InvalidRequestError(
+                "Stop sequences are not supported by distributed inference while "
+                "the model can reason. Omit them or turn thinking off.",
+                field="stop",
             )
         self._validate_request_features(kwargs)
         await self._require_healthy_cluster()

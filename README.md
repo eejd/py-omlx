@@ -282,6 +282,12 @@ Native Swift / SwiftUI menubar app (not Electron). Start, stop, and monitor the 
 
 Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stats (`stream_options.include_usage`), llama.cpp-style prefill progress (`return_progress`), Anthropic adaptive thinking, and vision inputs (images as base64 or URL, video as base64).
 
+On routes that return reasoning separately (`/v1/chat/completions` and `/v1/messages`), a client `stop` or `stop_sequences` string matches only in the visible answer. Text in the reasoning does not stop generation, and neither do the blank lines that open the answer. EOS and explicit stop tokens still apply everywhere, and text completions keep ordinary stops.
+
+A response that ends inside its reasoning has no stop match. If the token limit cut it off, the text is returned as reasoning. If the model ended the turn without writing its closing `</think>` tag, oMLX returns the text as the answer, including any stop string in it.
+
+Two backends differ. [Distributed inference](docs/experimental/distributed-cluster.md) rejects stop strings for gpt-oss, and for think-tag models unless the prompt already closes the think block; it does not detect other channel formats. [Splash](docs/Splash.md) receives them unchanged and applies its own matching, so the above does not cover it.
+
 | Endpoint | Description |
 |----------|-------------|
 | `POST /v1/chat/completions` | Chat completions (streaming) |

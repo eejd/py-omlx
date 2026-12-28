@@ -2374,6 +2374,87 @@ def test_ignore_eos_reaches_the_engine(
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
 
 
+def _serve_stop_route(monkeypatch, engine, path, body, output):
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=output)
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_chat = streamed
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            path, json={"model": "test-model", "max_tokens": 16, **body}
+        )
+    assert response.status_code == 200, response.text
+    return response, streamed_kwargs
+
+
+class TestStopStringsSkipReasoningRoutes:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "path, stop_field, separates_reasoning",
+        [
+            ("/v1/chat/completions", "stop", True),
+            ("/v1/messages", "stop_sequences", True),
+            ("/v1/completions", "stop", False),
+        ],
+    )
+    def test_client_stop_reaches_engine(
+        self,
+        monkeypatch,
+        prepared_chat_engine,
+        path,
+        stop_field,
+        separates_reasoning,
+        stream,
+    ):
+        # The engine applies stops, so the routes must hand them over unchanged.
+        output = GenerationOutput(
+            text="Count: 1 2 3 ", new_text="Count: 1 2 3 ", finish_reason="stop"
+        )
+        body = {"stream": stream, stop_field: ["17"]}
+        if separates_reasoning:
+            body["messages"] = [{"role": "user", "content": "Count 1 to 40"}]
+        else:
+            body["prompt"] = "Count 1 to 40"
+
+        _, streamed_kwargs = _serve_stop_route(
+            monkeypatch, prepared_chat_engine, path, body, output
+        )
+
+        if stream:
+            generated = streamed_kwargs[0]
+        else:
+            engine_call = (
+                prepared_chat_engine.chat
+                if separates_reasoning
+                else prepared_chat_engine.generate
+            )
+            generated = engine_call.call_args.kwargs
+        assert generated["stop"] == ["17"]
+        assert generated.get("stop_skips_reasoning", False) is separates_reasoning
+
+
 def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     tok = MagicMock(spec=[])
     tok.tool_call_start = "<tool_call>"

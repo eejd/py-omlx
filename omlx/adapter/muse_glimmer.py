@@ -339,6 +339,10 @@ class MuseGlimmerOutputParserSession:
         except TypeError:
             return self._tokenizer.decode([token_id])
 
+    @property
+    def reasoning_open(self) -> bool:
+        return self._splitter._think_open
+
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._splitter.stopped:
             return OutputParserTokenResult(is_stop=True, record_token=False)
