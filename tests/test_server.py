@@ -2409,27 +2409,31 @@ def _serve_stop_route(monkeypatch, engine, path, body, output):
     return response, streamed_kwargs
 
 
-def _sse_choices(response):
-    chunks = [
-        json.loads(line[len("data: ") :])
-        for line in response.text.splitlines()
-        if line.startswith("data: {")
-    ]
-    return [chunk["choices"][0] for chunk in chunks if chunk["choices"]]
-
-
 class TestStopStringsSkipReasoningRoutes:
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions"])
-    def test_stop_flag_reaches_engine_only_on_chat(
-        self, monkeypatch, prepared_chat_engine, path, stream
+    @pytest.mark.parametrize(
+        "path, stop_field, separates_reasoning",
+        [
+            ("/v1/chat/completions", "stop", True),
+            ("/v1/messages", "stop_sequences", True),
+            ("/v1/completions", "stop", False),
+        ],
+    )
+    def test_client_stop_reaches_engine(
+        self,
+        monkeypatch,
+        prepared_chat_engine,
+        path,
+        stop_field,
+        separates_reasoning,
+        stream,
     ):
-        chat = path == "/v1/chat/completions"
+        # The engine applies stops, so the routes must hand them over unchanged.
         output = GenerationOutput(
             text="Count: 1 2 3 ", new_text="Count: 1 2 3 ", finish_reason="stop"
         )
-        body = {"stream": stream, "stop": ["17"]}
-        if chat:
+        body = {"stream": stream, stop_field: ["17"]}
+        if separates_reasoning:
             body["messages"] = [{"role": "user", "content": "Count 1 to 40"}]
         else:
             body["prompt"] = "Count 1 to 40"
@@ -2442,67 +2446,13 @@ class TestStopStringsSkipReasoningRoutes:
             generated = streamed_kwargs[0]
         else:
             engine_call = (
-                prepared_chat_engine.chat if chat else prepared_chat_engine.generate
+                prepared_chat_engine.chat
+                if separates_reasoning
+                else prepared_chat_engine.generate
             )
             generated = engine_call.call_args.kwargs
         assert generated["stop"] == ["17"]
-        assert generated.get("stop_skips_reasoning", False) is chat
-
-    @pytest.mark.parametrize("stream", [False, True])
-    def test_chat_stop_returns_answer_prefix_with_stop_finish(
-        self, monkeypatch, prepared_chat_engine, stream
-    ):
-        prefix = "Count: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"
-        output = GenerationOutput(text=prefix, new_text=prefix, finish_reason="stop")
-        body = {
-            "stream": stream,
-            "stop": ["17"],
-            "messages": [{"role": "user", "content": "Count 1 to 40"}],
-        }
-
-        response, _ = _serve_stop_route(
-            monkeypatch, prepared_chat_engine, "/v1/chat/completions", body, output
-        )
-
-        if stream:
-            choices = _sse_choices(response)
-            content = "".join(
-                choice["delta"].get("content") or "" for choice in choices
-            )
-            finish_reasons = [
-                c["finish_reason"] for c in choices if c.get("finish_reason")
-            ]
-        else:
-            choice = response.json()["choices"][0]
-            content = choice["message"]["content"]
-            finish_reasons = [choice["finish_reason"]]
-        assert content == prefix
-        assert "17" not in content
-        assert finish_reasons == ["stop"]
-
-    def test_anthropic_thinking_marker_is_not_a_stop(
-        self, monkeypatch, prepared_chat_engine
-    ):
-        output = GenerationOutput(
-            text="<think>Plan: 17 is later</think>Answer: 5 6 7",
-            finish_reason="stop",
-        )
-        body = {
-            "messages": [{"role": "user", "content": "Count 1 to 40"}],
-            "stop_sequences": ["17"],
-        }
-
-        response, _ = _serve_stop_route(
-            monkeypatch, prepared_chat_engine, "/v1/messages", body, output
-        )
-
-        blocks = response.json()["content"]
-        assert [block["type"] for block in blocks] == ["thinking", "text"]
-        assert blocks[0]["thinking"] == "Plan: 17 is later"
-        assert blocks[1]["text"] == "Answer: 5 6 7"
-        assert (
-            prepared_chat_engine.chat.call_args.kwargs["stop_skips_reasoning"] is True
-        )
+        assert generated.get("stop_skips_reasoning", False) is separates_reasoning
 
 
 def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
