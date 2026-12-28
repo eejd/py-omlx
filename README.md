@@ -282,6 +282,8 @@ Native Swift / SwiftUI menubar app (not Electron). Start, stop, and monitor the 
 
 Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stats (`stream_options.include_usage`), llama.cpp-style prefill progress (`return_progress`), Anthropic adaptive thinking, and vision inputs (images as base64 or URL, video as base64).
 
+On routes that return reasoning separately, a client `stop` or `stop_sequences` string matches only in the visible answer. A marker that appears only in reasoning does not stop generation, so a reasoning-only or length-capped response returns its reasoning with no stop match. EOS and explicit stop tokens still apply everywhere, and text completions keep ordinary stops.
+
 | Endpoint | Description |
 |----------|-------------|
 | `POST /v1/chat/completions` | Chat completions (streaming) |
