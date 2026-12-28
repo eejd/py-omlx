@@ -2374,6 +2374,137 @@ def test_ignore_eos_reaches_the_engine(
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
 
 
+def _serve_stop_route(monkeypatch, engine, path, body, output):
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=output)
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_chat = streamed
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            path, json={"model": "test-model", "max_tokens": 16, **body}
+        )
+    assert response.status_code == 200, response.text
+    return response, streamed_kwargs
+
+
+def _sse_choices(response):
+    chunks = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: {")
+    ]
+    return [chunk["choices"][0] for chunk in chunks if chunk["choices"]]
+
+
+class TestStopStringsSkipReasoningRoutes:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions"])
+    def test_stop_flag_reaches_engine_only_on_chat(
+        self, monkeypatch, prepared_chat_engine, path, stream
+    ):
+        chat = path == "/v1/chat/completions"
+        output = GenerationOutput(
+            text="Count: 1 2 3 ", new_text="Count: 1 2 3 ", finish_reason="stop"
+        )
+        body = {"stream": stream, "stop": ["17"]}
+        if chat:
+            body["messages"] = [{"role": "user", "content": "Count 1 to 40"}]
+        else:
+            body["prompt"] = "Count 1 to 40"
+
+        _, streamed_kwargs = _serve_stop_route(
+            monkeypatch, prepared_chat_engine, path, body, output
+        )
+
+        if stream:
+            generated = streamed_kwargs[0]
+        else:
+            engine_call = (
+                prepared_chat_engine.chat if chat else prepared_chat_engine.generate
+            )
+            generated = engine_call.call_args.kwargs
+        assert generated["stop"] == ["17"]
+        assert generated.get("stop_skips_reasoning", False) is chat
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_chat_stop_returns_answer_prefix_with_stop_finish(
+        self, monkeypatch, prepared_chat_engine, stream
+    ):
+        prefix = "Count: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"
+        output = GenerationOutput(text=prefix, new_text=prefix, finish_reason="stop")
+        body = {
+            "stream": stream,
+            "stop": ["17"],
+            "messages": [{"role": "user", "content": "Count 1 to 40"}],
+        }
+
+        response, _ = _serve_stop_route(
+            monkeypatch, prepared_chat_engine, "/v1/chat/completions", body, output
+        )
+
+        if stream:
+            choices = _sse_choices(response)
+            content = "".join(
+                choice["delta"].get("content") or "" for choice in choices
+            )
+            finish_reasons = [
+                c["finish_reason"] for c in choices if c.get("finish_reason")
+            ]
+        else:
+            choice = response.json()["choices"][0]
+            content = choice["message"]["content"]
+            finish_reasons = [choice["finish_reason"]]
+        assert content == prefix
+        assert "17" not in content
+        assert finish_reasons == ["stop"]
+
+    def test_anthropic_thinking_marker_is_not_a_stop(
+        self, monkeypatch, prepared_chat_engine
+    ):
+        output = GenerationOutput(
+            text="<think>Plan: 17 is later</think>Answer: 5 6 7",
+            finish_reason="stop",
+        )
+        body = {
+            "messages": [{"role": "user", "content": "Count 1 to 40"}],
+            "stop_sequences": ["17"],
+        }
+
+        response, _ = _serve_stop_route(
+            monkeypatch, prepared_chat_engine, "/v1/messages", body, output
+        )
+
+        blocks = response.json()["content"]
+        assert [block["type"] for block in blocks] == ["thinking", "text"]
+        assert blocks[0]["thinking"] == "Plan: 17 is later"
+        assert blocks[1]["text"] == "Answer: 5 6 7"
+        assert (
+            prepared_chat_engine.chat.call_args.kwargs["stop_skips_reasoning"] is True
+        )
+
+
 def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     tok = MagicMock(spec=[])
     tok.tool_call_start = "<tool_call>"
