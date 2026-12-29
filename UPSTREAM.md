@@ -8,6 +8,7 @@ then the qwen35 guard revert (7b16a1bd), then this file, then `topic/bos-partial
 `integrate/v0.8.8-local02` = that `local` (eb7b2980) with the four 2026-12-26 topics below, each cut
 from `v0.8.8` and merged `--no-ff`. Tagged `v0.8.8-local02` on `local`.
 `integrate/v0.8.8-local03` = that `local` (8a5c45dd) with four more commits of `topic/forced-tool-choice` merged `--no-ff`.
+`integrate/1124-answer-stop` = `v0.8.8-local03` with `topic/1124-answer-stop` (cut from `v0.8.8`) merged `--no-ff`.
 
 ## Fork patch disposition against v0.8.8
 
@@ -23,6 +24,7 @@ from `v0.8.8` and merged `--no-ff`. Tagged `v0.8.8-local02` on `local`.
 | `65c92908`, `f49ea913` | `topic/mlx-headers-fallback` | new: NAX kernels (MoE gather, packed Qwen3.5, GLM-5 decode) find the headers of a system MLX of the running version, and stay off without them. `minimax_m3_vl/msa.py` still looks in the package only and falls back | on an M5 Pro with MacPorts MLX 0.32.5 the kernel tests go from 526 failed to 625 passed | not submitted |
 | `91dc47ed`, `75305430`, `66b36dbc`, `035f932f`, `f5c229a3`, `93790b27` | `topic/forced-tool-choice` | adopted from jundot/omlx@2e5b36fc (Hu Di, with JarJarFran, PR #6138): `tool_choice` `required` and named functions are honoured on `/v1/chat/completions` for the `qwen3_coder` and `json_tools` formats; other formats get a 400. `75305430` is ours: logprobs, first-token time and the token limit. `66b36dbc` to `93790b27` are ours: a `required` reply holds only calls that name offered tools (needs xgrammar) | the PR's tests and five of ours pass | open: jundot/omlx#6138, issue #2877. Retire when merged |
 | `8df2fb09` | `topic/qwen4-partial-turn` | adopted from jundot/omlx@a7dc5e27 (Jan Schermer, #6661): Qwen4 continues a partial assistant turn. Forced calls on Qwen4 need it | its tests pass | merged upstream after v0.8.8; drops out with the next release merge |
+| `fdae9841`..`807998f0` | `topic/1124-answer-stop` (#16) | new: with separate reasoning, client stops match only in the answer (close marker, answer-opening blank lines, length-cap flush, Muse Glimmer, Cohere2 MoE); distributed chat refuses `stop` with 400 for gpt_oss and while the prompt leaves reasoning open | scheduler, server, engine, parser and distributed tests pass; no real model yet | not submitted |
 
 Known limitation (same as v0.8.8): on the distributed partial path the remote `/v1/completions`
 adds default special tokens to the rendered text, so a template that emits BOS itself gets two.

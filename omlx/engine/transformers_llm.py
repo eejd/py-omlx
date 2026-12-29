@@ -73,6 +73,7 @@ from ..scheduler import (
     Scheduler,
     SchedulerConfig,
     _BoundarySnapshotProvider,
+    _find_stop,
     _output_tokens_cacheable,
     _ThinkTracker,
     junction_end,
@@ -498,6 +499,8 @@ class _Sequence:
     held_text: str = ""
     answer_start: int = 0
     stopped_on_text: bool = False
+    # A reasoning request has shown no answer text but whitespace so far.
+    answer_blank: bool = False
 
 
 class _TorchRunner:
@@ -636,6 +639,7 @@ class _TorchRunner:
                 think_end or self._think_end,
                 request.needs_think_prefix,
             )
+            seq.answer_blank = True
         self._incoming.append(seq)
 
     def abort(self, request_id: str) -> None:
@@ -949,10 +953,11 @@ class _TorchRunner:
 
     def _match_stop(self, seq: _Sequence, text: str) -> str:
         buffer = seq.held_text + text
+        blank_from = 0 if seq.answer_blank else None
         found = [
             pos
             for stop in seq.request.sampling_params.stop
-            if stop and (pos := buffer.find(stop)) >= 0
+            if stop and (pos := _find_stop(buffer, stop, 0, blank_from)) >= 0
         ]
         if found:
             seq.held_text = ""
@@ -968,7 +973,10 @@ class _TorchRunner:
             default=0,
         )
         seq.held_text = buffer[len(buffer) - keep :] if keep else ""
-        return buffer[: len(buffer) - keep]
+        released = buffer[: len(buffer) - keep]
+        if released.strip():
+            seq.answer_blank = False
+        return released
 
     def _finalize_output(
         self, seq: _Sequence, output: RequestOutput, finish_reason: str
@@ -1011,10 +1019,17 @@ class _TorchRunner:
                 answer_start = len(
                     self._tokenizer.decode(request.output_token_ids[:answer_start])
                 )
+            blank_from = answer_start if seq.think else None
             cuts = [
                 pos
                 for stop in request.sampling_params.stop
-                if stop and (pos := request.output_text.find(stop, answer_start)) >= 0
+                if stop
+                and (
+                    pos := _find_stop(
+                        request.output_text, stop, answer_start, blank_from
+                    )
+                )
+                >= 0
             ]
             request.output_text = request.output_text[: min(cuts, default=None)]
         output.output_text = request.output_text

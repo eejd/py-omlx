@@ -42,7 +42,7 @@ from omlx.engine_core import get_mlx_executor
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import ModelLoadingError, ModelUnavailableError
 from omlx.model_settings import ModelSettings
-from omlx.request import SamplingParams
+from omlx.request import Request, SamplingParams
 from omlx.scheduler import SchedulerConfig
 from omlx.settings import GlobalSettings
 from omlx.torch_runtime import latest_transformers, torch_runtime
@@ -706,3 +706,19 @@ def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
     generator = torch.Generator().manual_seed(0)
 
     assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+
+
+@needs_torch
+def test_stop_skips_the_whitespace_that_opens_a_reasoning_answer():
+    request = Request(
+        request_id="stop",
+        prompt="prompt",
+        sampling_params=SamplingParams(stop=["\n\n"]),
+    )
+    seq = transformers_llm._Sequence(request=request, answer_blank=True)
+    match_stop = functools.partial(transformers_llm._TorchRunner._match_stop, None)
+
+    released = [match_stop(seq, text) for text in ("\n\n", "Paris", "\n\nnext")]
+
+    assert "".join(released) == "\n\nParis"
+    assert seq.stopped_on_text
